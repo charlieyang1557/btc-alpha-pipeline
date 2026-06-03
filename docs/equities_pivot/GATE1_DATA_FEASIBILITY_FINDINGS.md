@@ -72,6 +72,18 @@
 
 ---
 
+## Codex cross-model review (2026-06-03)
+
+A Codex (GPT) cross-model leg reviewed the committed verdict (run synchronously; a first attempt stalled per the documented Codex no-show mode, retried clean). It **CONFIRMS** the verdict (CONDITIONAL-PASS — "the data problem does not kill the equities pivot") and the recommended architecture ("no materially better cheap clean option is visible"). Cross-model convergence with the Claude-family workflow on both. Its additions (none change the verdict; all are build-time obligations or wording precision):
+
+- **[Most important — a NEW catch] Terminal-return double-counting.** In CRSP CIZ, the delisting return is *folded into* `DlyRet`. Naively *also* appending the separate `DelRet` would **double-count** the terminal return. So the risk is bidirectional: the old literature warns about *missing/omitted* delisting returns (under-counting); CIZ's design creates a *double-counting* trap if joined naively. Codex's bottom line: terminal-return semantics is the single most under-weighted issue — the build gate needs **known-answer ticker-level delisting tests** (this sharpens our V1/V3 + H2 spot-check into THE first build check).
+- **[Wording precision — F1]** Say "UIUC/**WRDS academic access** is research-only," NOT "CRSP cannot be commercial." CRSP itself *can* be commercially licensed — so live deployment = commercially licensing CRSP/Compustat (a cost gate), not "the data becomes unusable."
+- **[Don't over-claim H7]** Compustat PIT-GICS via INDCLASS is "good enough for sector neutralization if licensed," but is not an "as-first-reported vintage guarantee" — fine for H7, don't conflate with S2.
+- **[Build-time data obligations, none Gate-1-killing if handled explicitly]** index reconstitution *announcement-vs-effective* date; ticker-reuse/as-of mapping (CRSP PERMNO solves it; retail permaticker needs as-of validation); **signal/execution timing — CRSP daily *open* coverage has historical limitations** (relevant to this project's signal-at-close/execute-next-open convention); dual-class/ADR/ETF/CEF/REIT **universe policy** (decide PERMNO-vs-PERMCO + share-class + ADR/fund exclusions before any backtest); freeze **raw vendor snapshots + release dates + hashes** (CRSP and vendor histories get revised).
+- **[Flag]** Codex did NOT independently confirm the specific "~13% missing as of 2017" (Tobek-Hronec) figure — confidence medium; the *direction* (massive improvement vs the 1990s 99.8%) holds. Keep the number flagged. Also: "Norgate beats CRSP on PIT Russell" is true for *Russell-constituent coverage only*, not overall data quality.
+
+**2-leg status:** Codex (cross-model) now confirms + the workflow's internal web-grounded verification = cross-model convergence on the verdict. The `quant-research-advisor` leg can be added at the Gate-1 SEAL (post-Charlie-confirmation) or on request.
+
 ## Next
 - Gate 1 resolves to **PASS** the moment Charlie confirms a clean path (most likely: WRDS approved + includes CRSP+Compustat+CCM → instant PASS at ~$0).
 - Then the next register (per the LOCK) is **Gate 2 — the economic-edge gate** (net-of-cost, post-decay, liquidity-filtered factor retains deployable IR?), where the alpha-origination + confirmation-power + short-borrow (F2) questions are tested. A clean-data PASS is **not** a pivot-go.
