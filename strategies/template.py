@@ -30,6 +30,32 @@ class BaseStrategy(bt.Strategy):
 
     STRATEGY_NAME: str = "unnamed"
     WARMUP_BARS: int = 0
+    # Immutable defaults keep legacy subclasses that omit super().__init__ safe.
+    _pending_order: bt.Order | None = None
+    _entry_bar: int | None = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_order: bt.Order | None = None
+        self._entry_bar: int | None = None
+
+    def notify_order(self, order: bt.Order) -> None:
+        """Keep one outstanding order; measure holding time from actual fills.
+
+        A deferred or partially filled order remains outstanding. Cancellation
+        releases it without pretending that a position was opened or closed.
+        Subclasses overriding this hook must call ``super().notify_order``.
+        """
+        if order.status in (order.Partial, order.Completed):
+            if order.isbuy() and self._entry_bar is None and self.position:
+                self._entry_bar = len(self)
+            elif order.issell() and not self.position:
+                self._entry_bar = None
+        if (self._pending_order is not None
+                and order.ref == self._pending_order.ref
+                and order.status in (order.Completed, order.Canceled, order.Expired,
+                                     order.Margin, order.Rejected)):
+            self._pending_order = None
 
     def get_params_dict(self) -> dict[str, Any]:
         """Return strategy parameters as a JSON-serializable dict.

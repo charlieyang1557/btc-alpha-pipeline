@@ -28,6 +28,24 @@ from scripts.run_phase2c_evaluation_gate import _strip_markdown_fence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(scope="session")
+def integration_feature_cache(tmp_path_factory):
+    """Lazy, provenance-bearing cache shared only by real-engine integration tests."""
+    return tmp_path_factory.mktemp("integration_features") / "features.parquet"
+
+
+@pytest.fixture(autouse=True)
+def isolate_integration_feature_outputs(request, monkeypatch):
+    # These modules exercise the real compiler/engine. Let its ordinary loader
+    # build a fresh cache on first use rather than altering sealed local caches.
+    modules = {"test_dsl_baselines", "test_dsl_integration", "test_regime_holdout",
+               "test_t1_1_artifact_writer"}
+    if request.module.__name__.split(".")[-1] in modules:
+        import strategies.dsl_compiler as compiler
+        monkeypatch.setattr(compiler, "DEFAULT_FEATURES_PATH",
+                            request.getfixturevalue("integration_feature_cache"))
+
+
 @pytest.fixture
 def btc_parquet_path() -> Path:
     """Canonical BTC OHLCV parquet path used by engine tests."""

@@ -88,7 +88,11 @@ def compute_signal_decay(
     deltas = merged["delta"].to_numpy(dtype=float)
     p_value, n_eff = _wilcoxon_one_sided_less(deltas)
 
-    detected = bool(np.isfinite(p_value) and p_value <= ALPHA)
+    # A finite all-zero sample is the specified valid negative. No finite
+    # observations is an indeterminate mode, never evidence of no detection.
+    has_finite_observations = bool(np.isfinite(deltas).any())
+    detected = (bool(np.isfinite(p_value) and p_value <= ALPHA)
+                if has_finite_observations else None)
 
     # Descriptive supplements (sealed §2.a) — exclude non-finite first.
     finite_deltas = deltas[np.isfinite(deltas)]
@@ -140,6 +144,7 @@ def compute_signal_decay(
     return {
         "mode": "§2.a signal decay",
         "detected": detected,
+        "indeterminate_reason": None if has_finite_observations else "no finite observations",
         "p_value": p_value,
         "n_effective": n_eff,
         "alpha": ALPHA,

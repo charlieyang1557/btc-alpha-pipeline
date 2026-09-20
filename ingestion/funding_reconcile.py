@@ -19,7 +19,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import logging
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -34,12 +33,9 @@ from ingestion.validators import save_report, validate_funding
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -55,7 +51,7 @@ QUALITY_DIR = PROJECT_ROOT / "data" / "quality"
 SOURCE_PRIORITY = {"binance_vision": 0, "ccxt_binance": 1}
 
 
-def archive_file(file_path: Path, archive_dir: Path = ARCHIVE_DIR) -> Path | None:
+def archive_file(file_path: Path, archive_dir: Path | None = None) -> Path | None:
     """Archive the current canonical funding file before overwriting.
 
     Creates a timestamped copy in `archive_dir` (default data/raw/archive/).
@@ -71,6 +67,7 @@ def archive_file(file_path: Path, archive_dir: Path = ARCHIVE_DIR) -> Path | Non
         logger.warning("No file to archive: %s", file_path)
         return None
 
+    archive_dir = ARCHIVE_DIR if archive_dir is None else archive_dir
     archive_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive_name = f"{file_path.stem}_{timestamp}{file_path.suffix}"

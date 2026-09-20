@@ -929,8 +929,9 @@ class TestBCNarrowPhase2ProducerEdits:
         return _fake
 
     @pytest.fixture
-    def stub_candidate(self) -> dict:
-        """Stub candidate dict matching _load_corrected_candidates schema."""
+    def stub_candidate(self, monkeypatch) -> dict:
+        """A mocked-engine wiring fixture must not depend on private API payloads."""
+        monkeypatch.setattr(runner, "_load_dsl_from_response", lambda *args: MagicMock(name="stub_dsl"))
         return {
             "hypothesis_hash": "18d92ce5d0b40cc7" + "a" * 48,  # 64-char hex
             "position": 32,
@@ -1951,15 +1952,8 @@ class TestBCNarrowPhase2ProducerEdits:
             "wf_test_period_sharpe": 0.85,
         }
 
-        # FIX 4 (manifest isolation): The _evaluate_one_candidate → run_regime_holdout
-        # call chain does not thread manifest_dir, so it uses the on-disk production
-        # manifest dir. To isolate this test from the mutable production manifest, the
-        # stale manifest (produced by a prior registry snapshot) was deleted and the
-        # current 33-factor registry will write a fresh one on first run. Future runs
-        # find the fresh manifest matching the live registry hash → no drift. This is
-        # the acknowledged approach for test isolation when manifest_dir cannot be
-        # threaded (data/compiled_strategies/ is gitignored/local-only).
-        with patch(
+        # Compile into a temporary manifest namespace; production manifests remain untouched.
+        with patch("strategies.dsl_compiler.DEFAULT_FEATURES_PATH", tmp_path / "features.parquet"), patch(
             "scripts.run_phase2c_evaluation_gate._load_dsl_from_response",
             return_value=dsl_bollinger_zscore_reversion,
         ), patch(
@@ -1978,6 +1972,7 @@ class TestBCNarrowPhase2ProducerEdits:
                 artifact_dir_root=artifact_dir_root,
                 parent_run_id_override=BCNARROW_PARENT_RUN_ID,
                 db_path=db_path,
+                manifest_dir=tmp_path / "manifests",
             )
 
         artifact_dir = artifact_dir_root / candidate["hypothesis_hash"]
@@ -2266,7 +2261,7 @@ class TestBCNarrowPhase2ProducerEdits:
         ), patch(
             # CR6-B1: no-op env_config override builder
             "scripts.run_phase2c_evaluation_gate._build_phase4_env_config_override",
-            return_value={"evaluation_regimes": {"forward_2026": {"end": "2026-04-16"}}},
+            return_value={"evaluation_regimes": {"forward_2026": {"start": "2026-01-01", "end": "2026-04-16"}}},
         ), patch(
             # CR6-B1: no-op W5 candidate evaluator (real engine not runnable in unit-test scope)
             "scripts.run_phase2c_evaluation_gate._evaluate_one_candidate",
@@ -2293,6 +2288,8 @@ class TestBCNarrowPhase2ProducerEdits:
         ), patch(
             "scripts.run_phase2c_evaluation_gate._finalize_batch_registry_preflight_or_raise",
             return_value=None,
+        ), patch("scripts.evaluation_artifacts.validate_run"), patch(
+            "scripts.evaluation_artifacts.write_candidate_manifest"
         ), patch("sys.argv", argv):
             from scripts.run_phase2c_evaluation_gate import main
             if should_pass:

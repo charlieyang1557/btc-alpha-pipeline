@@ -13,8 +13,8 @@ dependencies = [
     "pandas~=2.2.0",
     "numpy~=1.26.0",
     "pyarrow~=15.0.0",        # Parquet read/write
-    "ccxt~=4.0.0",             # Exchange API (incremental updates)
-    "requests~=2.31.0",        # HTTP for Binance Vision downloads
+    "ccxt>=4.5.49,<5",             # Exchange API (incremental updates)
+    "requests>=2.32.5,<3",        # HTTP for Binance Vision downloads
     "pyyaml~=6.0",             # Config file parsing
 
     # === Phase 1: Backtesting ===
@@ -35,24 +35,45 @@ dev = [
     "pytest>=8.0.0",
     "pytest-cov>=4.1.0",
     "ruff>=0.4.0",            # Linting + formatting
-    "ipython>=8.0.0",         # Interactive exploration
-    "scipy>=1.12.0",          # Required at test register by Phase 4 closeout
+    "scipy>=1.10.0,<2",          # Required at test register by Phase 4 closeout
                               # machinery (binomial threshold sanity checks)
                               # + Phase 2C statistical-significance machinery
                               # consumers under tests/.
 ]
 
 phase1 = [
-    "backtrader>=1.9.78",
-    "matplotlib>=3.8.0",
-    "scipy>=1.12.0",
+    "backtrader==1.9.78.123",
+    "matplotlib>=3.6.2,<4",
+    "scipy>=1.10.0,<2",
 ]
 
 phase2 = [
-    "anthropic>=0.40.0",
-    "vectorbt>=0.26.0",
-    "pydantic~=2.0",           # DSL schema validation (D2)
+    "anthropic>=0.88.0,<1",
+    "python-dotenv>=1.1.1,<2",  # Installed equities evidence CLI
+    "pydantic>=2.11.9,<3",           # DSL schema validation (D2)
 ]
+
+# Historical vectorbt spikes are optional research tooling, not a dependency
+# of the production engine, agents, or the offline CI suite.
+research = ["vectorbt>=0.26.0"]
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+namespaces = true
+include = [
+    "agents", "agents.critic", "agents.orchestrator", "agents.proposer",
+    "backtest", "factors", "ingestion", "phase5", "phase5.labels", "phase5.modes",
+    "pipeline_utils", "scripts", "strategies", "strategies.baseline", "config",
+]
+
+[tool.setuptools.package-data]
+# Config is a read-only namespace resource package. Shipping the original YAML
+# beside the installed Python packages preserves file-relative config lookups.
+config = ["*.yaml"]
+strategies = ["dsl_baselines/*.json"]
+scripts = ["legacy_evaluation_identity.json"]
 
 [tool.ruff]
 line-length = 100

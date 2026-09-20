@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 import scripts.run_d7_stage2c_batch as stage2c
+from agents.critic.d7b_stub import StubD7bBackend
 from agents.critic.batch_context import (
     DEFAULT_MOMENTUM_FACTORS,
     THEME_ANCHOR_FACTORS,
@@ -284,6 +285,24 @@ def tmp_config(tmp_path):
 # ---------------------------------------------------------------------------
 # 1. End-to-end 20-call stub fire
 # ---------------------------------------------------------------------------
+
+
+def test_budget_refusal_records_budget_abort_before_send(tmp_config, monkeypatch):
+    config, _ = tmp_config
+
+    class UnaffordableBackend(StubD7bBackend):
+        def reservation_cost_usd(self, *args):
+            return 1.0
+
+    config.backend_factory = lambda **kwargs: UnaffordableBackend()
+    monkeypatch.setattr(stage2c, "run_critic", lambda *args: pytest.fail("request sent"))
+
+    aggregate = stage2c.run_stage2c(config)
+    persisted = json.loads(config.aggregate_record_path.read_text())
+    assert aggregate["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["completed_call_count"] == 0
+    assert persisted["abort_at_call_index"] == 1
 
 
 def test_end_to_end_stub_fire_writes_20_records(tmp_config, monkeypatch):

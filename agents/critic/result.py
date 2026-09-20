@@ -53,6 +53,8 @@ class CriticResult:
     d7b_output_tokens: int | None
     d7b_retry_count: int
     d7b_scan_results: dict | None = None
+    d7b_billing_status: str = "unknown"
+    d7b_raw_response_sha256: str | None = None
 
     # Timing
     critic_timing_ms: dict[str, float] = field(
@@ -82,6 +84,8 @@ class CriticResult:
             "d7b_output_tokens": self.d7b_output_tokens,
             "d7b_retry_count": self.d7b_retry_count,
             "d7b_scan_results": self.d7b_scan_results,
+            "d7b_billing_status": self.d7b_billing_status,
+            "d7b_raw_response_sha256": self.d7b_raw_response_sha256,
             "critic_timing_ms": dict(self.critic_timing_ms),
             "critic_error_signature": self.critic_error_signature,
             "critic_error_full_path": self.critic_error_full_path,
@@ -105,6 +109,8 @@ class CriticResult:
             d7b_output_tokens=d["d7b_output_tokens"],
             d7b_retry_count=d["d7b_retry_count"],
             d7b_scan_results=d.get("d7b_scan_results"),
+            d7b_billing_status=d.get("d7b_billing_status", "unknown"),
+            d7b_raw_response_sha256=d.get("d7b_raw_response_sha256"),
             critic_timing_ms=dict(d.get("critic_timing_ms", {})),
             critic_error_signature=d.get("critic_error_signature"),
             critic_error_full_path=d.get("critic_error_full_path"),

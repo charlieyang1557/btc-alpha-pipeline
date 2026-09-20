@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 import scripts.run_d7_stage2d_batch as stage2d
+from agents.critic.d7b_stub import StubD7bBackend
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +86,25 @@ def _make_stub_config(tmp_path: Path) -> stage2d.Stage2dConfig:
     # Deterministic clock for on-disk equality assertions.
     config.now_iso_fn = lambda: "2026-04-23T12:00:00Z"
     return config
+
+
+def test_budget_refusal_records_budget_abort_before_send(tmp_path, monkeypatch):
+    config = _make_stub_config(tmp_path)
+    monkeypatch.setattr(stage2d, "DRYRUN_ROOT", tmp_path)
+
+    class UnaffordableBackend(StubD7bBackend):
+        def reservation_cost_usd(self, *args):
+            return 9.0
+
+    config.backend_factory = lambda **kwargs: UnaffordableBackend()
+    monkeypatch.setattr(stage2d, "run_critic", lambda *args: pytest.fail("request sent"))
+
+    aggregate = stage2d.run_stage2d(config)
+    persisted = json.loads(config.aggregate_record_path.read_text())
+    assert aggregate["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["completed_call_count"] == 0
+    assert persisted["abort_at_call_index"] == 1
 
 
 def _make_live_config_pointing_at(

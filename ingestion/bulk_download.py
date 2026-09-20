@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import logging
 import shutil
 import sys
 import zipfile
@@ -31,12 +30,9 @@ import requests
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -496,6 +492,9 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+
+    if args.pair != "BTCUSDT" or getattr(args, "interval", "1h") != "1h" or getattr(args, "exchange", "binance") != "binance":
+        raise ValueError("This dataset supports only BTCUSDT, 1h, Binance global")
 
     month_keys = generate_month_keys(args.start, args.end)
     logger.info("Will download %d months: %s to %s", len(month_keys), month_keys[0], month_keys[-1])

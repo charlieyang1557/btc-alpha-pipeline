@@ -53,6 +53,7 @@ class MeanReversion(BaseStrategy):
         return self.p.zscore_period
 
     def __init__(self) -> None:
+        super().__init__()
         self.sma = bt.indicators.SMA(self.data.close, period=self.p.zscore_period)
         self.std = bt.indicators.StdDev(self.data.close, period=self.p.zscore_period)
 
@@ -62,6 +63,9 @@ class MeanReversion(BaseStrategy):
         Buy when z-score drops below entry threshold (oversold),
         exit when z-score rises above exit threshold (mean reversion).
         """
+        if self._pending_order is not None:
+            return
+
         std_val = self.std[0]
         if std_val < 1e-10:
             return  # Avoid division by near-zero std
@@ -69,6 +73,6 @@ class MeanReversion(BaseStrategy):
         z = (self.data.close[0] - self.sma[0]) / std_val
 
         if z < self.p.entry_z and not self.position:
-            self.buy()
+            self._pending_order = self.buy()
         elif z > self.p.exit_z and self.position:
-            self.close()
+            self._pending_order = self.close()

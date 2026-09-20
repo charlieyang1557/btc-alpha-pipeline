@@ -30,7 +30,9 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -330,6 +332,7 @@ class EquityCurveCollector(bt.Analyzer):
     def __init__(self) -> None:
         super().__init__()
         self._equity: list[tuple[datetime, float]] = []
+        self._positions: list[tuple[datetime, float]] = []
 
     def prenext(self) -> None:
         """Skip warmup bars — do not record equity during prenext phase.
@@ -344,6 +347,7 @@ class EquityCurveCollector(bt.Analyzer):
         dt = self.strategy.data.datetime.datetime(0)
         value = self.strategy.broker.getvalue()
         self._equity.append((dt, value))
+        self._positions.append((dt, float(self.strategy.position.size)))
 
     def get_equity_curve(self) -> pd.Series:
         """Return datetime-indexed Series of portfolio values.
@@ -355,6 +359,14 @@ class EquityCurveCollector(bt.Analyzer):
             return pd.Series(dtype=float)
         dts, vals = zip(*self._equity)
         return pd.Series(vals, index=pd.DatetimeIndex(dts), dtype=float)
+
+
+    def get_positions(self) -> pd.Series:
+        """Actual broker sizes on equity timestamps, including terminal exposure."""
+        if not self._positions:
+            return pd.Series(dtype=float)
+        dts, sizes = zip(*self._positions)
+        return pd.Series(sizes, index=pd.DatetimeIndex(dts), dtype=float)
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +693,7 @@ class BacktestResult:
     start_date: datetime
     end_date: datetime
     params: dict[str, Any] = field(default_factory=dict)
+    positions: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +712,7 @@ def run_backtest(
     db_path: Path | None = None,
     execution_config_path: Path | None = None,
     lineage_context: "Any | None" = None,
+    artifact_dir: Path | None = None,
 ) -> BacktestResult:
     """Execute a single-run backtest.
 
@@ -720,11 +734,22 @@ def run_backtest(
         cash: Initial capital (default $10,000).
         write_registry: Whether to log the run to experiments.db.
         db_path: Path to experiment registry DB. Uses default if None.
+        artifact_dir: Base directory for verifying filled lineage artifact paths.
 
     Returns:
         BacktestResult with trades, equity curve, metrics, and paths.
     """
-    run_id = str(uuid.uuid4())
+    if lineage_context is not None:
+        from backtest.artifact_schema import LineageContext
+        if not isinstance(lineage_context, LineageContext):
+            raise TypeError("lineage_context must be a LineageContext")
+        lineage_context.revalidate_for_write()
+        run_id = lineage_context.run_id
+        if "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+            raise ValueError("lineage_context.run_id must be a safe filename component")
+        _require_unused_run_identity(run_id, db_path, write_registry=write_registry)
+    else:
+        run_id = str(uuid.uuid4())
     strategy_params = strategy_params or {}
 
     # 1. Load data
@@ -815,6 +840,7 @@ def run_backtest(
             db_path=db_path,
             execution_config_path=execution_config_path,
             lineage_context=lineage_context,
+            artifact_dir=artifact_dir,
         )
 
     result = BacktestResult(
@@ -829,6 +855,7 @@ def run_backtest(
         start_date=start_date,
         end_date=end_date,
         params=strategy_params,
+        positions=equity_collector.get_positions(),
     )
 
     logger.info(
@@ -845,6 +872,34 @@ def run_backtest(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _require_unused_run_identity(
+    run_id: str, db_path: Path | None, *, write_registry: bool,
+) -> None:
+    """Reject a reused caller identity before loading data or publishing artifacts."""
+    csv_path = RESULTS_DIR / f"trades_{run_id}.csv"
+    if csv_path.exists() or csv_path.is_symlink():
+        raise FileExistsError(f"Trade artifact already exists for run_id={run_id!r}")
+    if not write_registry:
+        return
+    from backtest.experiment_registry import DEFAULT_DB_PATH
+
+    registry_path = Path(db_path or DEFAULT_DB_PATH)
+    if not registry_path.exists():
+        return
+    # Read-only preflight must not initialize or migrate a caller's registry.
+    conn = sqlite3.connect(registry_path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        has_runs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'"
+        ).fetchone()
+        if has_runs and conn.execute(
+            "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone():
+            raise FileExistsError(f"Registry run_id={run_id!r} already exists")
+    finally:
+        conn.close()
 
 
 def _save_trade_csv(run_id: str, trades: list[dict[str, Any]]) -> Path | None:
@@ -864,8 +919,18 @@ def _save_trade_csv(run_id: str, trades: list[dict[str, Any]]) -> Path | None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     csv_path = RESULTS_DIR / f"trades_{run_id}.csv"
 
-    df = pd.DataFrame(trades)
-    df.to_csv(csv_path, index=False)
+    # Publish complete bytes without replacing an earlier run, including if
+    # another writer created the destination after the identity preflight.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=RESULTS_DIR, suffix=".tmp",
+                                         encoding="utf-8", newline="", delete=False) as stream:
+            temp_path = Path(stream.name)
+            pd.DataFrame(trades).to_csv(stream, index=False)
+        os.link(temp_path, csv_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     logger.info("Trade log saved: %s (%d trades)", csv_path, len(trades))
     return csv_path
 
@@ -1659,6 +1724,7 @@ def run_walk_forward(
     overall_end: date | None = None,
     train_ranges: list[tuple[date, date]] | None = None,
     execution_config_path: Path | None = None,
+    write_registry: bool = True,
 ) -> WalkForwardResult:
     """Execute walk-forward backtesting across rolling windows.
 
@@ -1703,6 +1769,7 @@ def run_walk_forward(
         parquet_path: Path to OHLCV parquet file. Uses default if None.
         cash: Initial capital per window (default $10,000).
         db_path: Path to experiment registry DB. Uses default if None.
+        write_registry: Write window and summary records when True.
         walk_forward_config: Override window params dict with keys:
             train_months, test_months, step_months.
         overall_start: Override start date for window generation
@@ -1872,26 +1939,27 @@ def run_walk_forward(
 
         # Write window registry row
         window_run_id = result.run_id
-        _write_to_registry(
-            run_id=window_run_id,
-            strategy_cls=strategy_cls,
-            strategy_params=strategy_params,
-            start_date=test_start_dt,
-            end_date=data_end_dt,
-            effective_start=test_effective_start,
-            warmup_bars=result.warmup_bars,
-            cost_model=cost_model,
-            metrics=test_metrics,
-            db_path=db_path,
-            run_type="walk_forward_window",
-            parent_run_id=summary_run_id,
-            train_start=data_start_dt,
-            train_end=datetime(
-                w_train_end.year, w_train_end.month, w_train_end.day,
-                hour=23, tzinfo=timezone.utc,
-            ),
-            execution_config_path=execution_config_path,
-        )
+        if write_registry:
+            _write_to_registry(
+                run_id=window_run_id,
+                strategy_cls=strategy_cls,
+                strategy_params=strategy_params,
+                start_date=test_start_dt,
+                end_date=data_end_dt,
+                effective_start=test_effective_start,
+                warmup_bars=result.warmup_bars,
+                cost_model=cost_model,
+                metrics=test_metrics,
+                db_path=db_path,
+                run_type="walk_forward_window",
+                parent_run_id=summary_run_id,
+                train_start=data_start_dt,
+                train_end=datetime(
+                    w_train_end.year, w_train_end.month, w_train_end.day,
+                    hour=23, tzinfo=timezone.utc,
+                ),
+                execution_config_path=execution_config_path,
+            )
 
         window_results.append(result)
         window_metrics_list.append(test_metrics)
@@ -1927,37 +1995,38 @@ def run_walk_forward(
         hour=23, tzinfo=timezone.utc,
     )
 
-    _write_to_registry(
-        run_id=summary_run_id,
-        strategy_cls=strategy_cls,
-        strategy_params=strategy_params,
-        start_date=first_test_start_dt,
-        end_date=last_test_end_dt,
-        effective_start=None,
-        warmup_bars=window_results[0].warmup_bars if window_results else 0,
-        cost_model=cost_model,
-        metrics=summary_metrics,
-        db_path=db_path,
-        run_type="walk_forward_summary",
-        parent_run_id=None,
-        train_start=first_train_start_dt,
-        train_end=last_train_end_dt,
-        notes=json.dumps({
-            "num_windows": len(windows),
-            "train_months": train_months,
-            "test_months": test_months,
-            "step_months": step_months,
-            # Disjoint-range provenance: callers reading the summary
-            # row should consult train_ranges (not the train_start /
-            # train_end span) for the actual training periods.
-            "train_ranges": [
-                [r_start.isoformat(), r_end.isoformat()]
-                for r_start, r_end in ranges
-            ],
-            "params": strategy_params or {},
-        }),
-        execution_config_path=execution_config_path,
-    )
+    if write_registry:
+        _write_to_registry(
+            run_id=summary_run_id,
+            strategy_cls=strategy_cls,
+            strategy_params=strategy_params,
+            start_date=first_test_start_dt,
+            end_date=last_test_end_dt,
+            effective_start=None,
+            warmup_bars=window_results[0].warmup_bars if window_results else 0,
+            cost_model=cost_model,
+            metrics=summary_metrics,
+            db_path=db_path,
+            run_type="walk_forward_summary",
+            parent_run_id=None,
+            train_start=first_train_start_dt,
+            train_end=last_train_end_dt,
+            notes=json.dumps({
+                "num_windows": len(windows),
+                "train_months": train_months,
+                "test_months": test_months,
+                "step_months": step_months,
+                # Disjoint-range provenance: callers reading the summary
+                # row should consult train_ranges (not the train_start /
+                # train_end span) for the actual training periods.
+                "train_ranges": [
+                    [r_start.isoformat(), r_end.isoformat()]
+                    for r_start, r_end in ranges
+                ],
+                "params": strategy_params or {},
+            }),
+            execution_config_path=execution_config_path,
+        )
 
     logger.info(
         "Walk-forward complete: %d windows, mean_sharpe=%.3f, "
@@ -2838,7 +2907,7 @@ def _cli_walk_forward(
         strategy_params=strategy_params,
         parquet_path=parquet_path,
         cash=args.cash,
-        db_path=None if not args.no_registry else Path("/dev/null"),
+        write_registry=not args.no_registry,
     )
 
     # Print summary

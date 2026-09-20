@@ -341,6 +341,13 @@ def write_outputs(
     logger.info(f"wrote {summary_path}")
 
 
+def _format_summary_stat(value: Any, spec: str) -> str:
+    """Render nullable JSON statistics without inventing a measured value."""
+    if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "unavailable"
+    return format(value, spec)
+
+
 def render_summary(
     mode_results: dict[str, Any],
     multi_mode: dict[str, Any],
@@ -370,12 +377,15 @@ def render_summary(
         if r.get("execution_suspended"):
             detected_str = f"SUSPENDED ({r.get('suspension_cause')})"
             stat_str = ""
+        elif r.get("detected") is None:
+            detected_str = "indeterminate (real-data-NaN)"
+            stat_str = r.get("indeterminate_reason", "statistic unavailable")
         else:
             detected_str = "✓ detected" if r["detected"] else "not detected"
             if mode_key == "signal_decay":
-                stat_str = f"Wilcoxon p={r['p_value']:.4g} n={r['n_effective']}"
+                stat_str = f"Wilcoxon p={_format_summary_stat(r.get('p_value'), '.4g')} n={r['n_effective']}"
             elif mode_key == "cost_drag":
-                stat_str = f"Wilcoxon p={r['p_value']:.4g} on ρ_i across [7,13,15,17]bps"
+                stat_str = f"Wilcoxon p={_format_summary_stat(r.get('p_value'), '.4g')} on ρ_i across [7,13,15,17]bps"
             elif mode_key == "cohort_weakness":
                 stat_str = (
                     f"rank_median={r['primary_oos']['rank_median']:.3f} "
@@ -389,7 +399,7 @@ def render_summary(
             elif mode_key == "success_metric_mismatch":
                 p_a = r["primary_15bps"]["per_stratum"]["stratum_a_calendar_effect"]["p_value"]
                 p_b = r["primary_15bps"]["per_stratum"]["stratum_b_non_calendar"]["p_value"]
-                stat_str = f"Wilcoxon p_A={p_a:.4g} p_B={p_b:.4g} Bonferroni α=0.025"
+                stat_str = f"Wilcoxon p_A={_format_summary_stat(p_a, '.4g')} p_B={_format_summary_stat(p_b, '.4g')} Bonferroni α=0.025"
             elif mode_key == "regime_change":
                 stat_str = (
                     f"forward_T={r['forward_T']:.5f} "
@@ -410,6 +420,8 @@ def render_summary(
         lines.append("")
         for mode_key, label in multi_mode["per_mode_labels"].items():
             lines.append(f"- **{mode_key}**: {label}")
+    elif multi_mode.get("nan_modes"):
+        lines.append("§3.1 has no detected modes and retains indeterminate inputs; §3.2 handles the indeterminate Case A reading")
     else:
         lines.append("§3.1 silent — 0 modes detected at canonical binary register; §3.2 handles per XOR complementarity")
     lines.append("")

@@ -6,14 +6,15 @@ This script is the final step of the D7 Stage 2a pipeline. It:
        batch at a given position.
     2. Runs ``run_critic()`` with either the stub backend (default) or
        the live Sonnet backend (``--confirm-live``).
-    3. Writes raw artifacts to ``raw_payloads/batch_<uuid>/critic/``.
-    4. Charges the production spend ledger (``agents/spend_ledger.db``).
+    3. Preserves each call's output artifacts without replacing prior evidence.
+    4. Reserves the live request cost in the production spend ledger.
 
 Safety flags:
 
     ``--stub`` (default)
         Uses ``StubD7bBackend`` against real replay artifacts. Exercises
         the full reconstruction + orchestrator path without API calls.
+        Outputs and its ledger default to ``dryrun_payloads/dryrun_stage2a/``.
 
     ``--confirm-live``
         Uses ``LiveSonnetD7bBackend`` for a real Sonnet API call. This
@@ -61,6 +62,7 @@ from agents.critic.d7b_stub import StubD7bBackend  # noqa: E402
 from agents.critic.orchestrator import run_critic  # noqa: E402
 from agents.critic.replay import reconstruct_batch_context_at_position  # noqa: E402
 from agents.orchestrator.budget_ledger import BudgetLedger  # noqa: E402
+from agents.orchestrator.request_budget import settle_reservation  # noqa: E402
 from strategies.dsl import StrategyDSL  # noqa: E402, F401
 
 
@@ -135,7 +137,9 @@ def run_live(
     *,
     confirm_live: bool = False,
     artifacts_root: Path = Path("raw_payloads"),
-    ledger_path: Path = LEDGER_PATH,
+    ledger_path: Path | None = None,
+    output_root: Path | None = None,
+    call_record_path: Path | None = None,
 ) -> dict:
     """Run the D7 Stage 2a pipeline against real replay artifacts.
 
@@ -145,12 +149,41 @@ def run_live(
         confirm_live: If True, use the live Sonnet backend. If False
             (default), use the stub backend.
         artifacts_root: Root containing ``batch_<uuid>/`` subdirs.
-        ledger_path: Path to the production spend ledger.
+        ledger_path: Spend ledger; defaults to an isolated ledger for stub runs.
+        output_root: Output root, separate from replay inputs in stub mode.
+        call_record_path: Metadata output; existing artifacts are never replaced.
 
     Returns:
         CriticResult as a dict.
     """
     request_ts = datetime.now(timezone.utc)
+    if output_root is None:
+        output_root = artifacts_root if confirm_live else Path("dryrun_payloads/dryrun_stage2a")
+    critic_dir = output_root / f"batch_{batch_uuid}" / "critic"
+    result_path = critic_dir / f"call_{position:04d}_critic_result.json"
+    if call_record_path is None:
+        call_record_path = (
+            LIVE_CALL_RECORD_PATH if confirm_live
+            else critic_dir / f"call_{position:04d}_call_record.json"
+        )
+    if ledger_path is None:
+        ledger_path = LEDGER_PATH if confirm_live else output_root / "ledger_dryrun.db"
+    record_target = call_record_path.resolve()
+    ledger_target = ledger_path.resolve()
+    critic_target = critic_dir.resolve()
+    call_prefix = f"call_{position:04d}_"
+    if record_target == ledger_target:
+        raise ValueError("Call record and ledger must use distinct output paths")
+    if (record_target.parent == critic_target and record_target.name.startswith(call_prefix)
+            and record_target.name != f"{call_prefix}call_record.json"):
+        raise ValueError("Call record path uses a reserved critic artifact filename")
+    if ledger_target.parent == critic_target and ledger_target.name.startswith(call_prefix):
+        raise ValueError("Ledger path uses a reserved critic artifact filename")
+    existing = list(critic_dir.glob(f"call_{position:04d}_*"))
+    if call_record_path.exists() or call_record_path.is_symlink():
+        existing.append(call_record_path)
+    if existing:
+        raise FileExistsError(f"Refusing to replace existing critic call evidence: {existing}")
 
     # Reconstruct replay context.
     dsl, theme, batch_context = reconstruct_batch_context_at_position(
@@ -173,16 +206,15 @@ def run_live(
             sys.exit(1)
 
         from agents.critic.d7b_live import (
-            D7B_STAGE2A_COST_CEILING_USD,
             LiveSonnetD7bBackend,
         )
 
         backend = LiveSonnetD7bBackend(
-            raw_payload_dir=artifacts_root,
+            raw_payload_dir=output_root,
             api_call_number=position,
             batch_id=batch_uuid,
         )
-        est_cost = D7B_STAGE2A_COST_CEILING_USD
+        est_cost = backend.reservation_cost_usd(dsl, theme, batch_context)
         backend_label = "live"
     else:
         backend = StubD7bBackend()
@@ -193,7 +225,7 @@ def run_live(
 
     # Ledger pre-charge.
     ledger = BudgetLedger(ledger_path)
-    row_id = ledger.write_pending(
+    row_id = ledger.reserve(
         batch_id=batch_uuid,
         api_call_kind=f"d7b_critic_{backend_label}",
         backend_kind="d7b_critic",
@@ -202,6 +234,9 @@ def run_live(
         now=request_ts,
         notes=f"Stage 2a {backend_label}, position={position}",
     )
+    if row_id is None:
+        raise RuntimeError("budget cap: cannot afford critic request reservation")
+
 
     # Run critic.
     result = run_critic(dsl, theme, batch_context, backend)
@@ -213,10 +248,10 @@ def run_live(
     actual_cost = 0.0
     if result.d7b_cost_actual_usd is not None:
         actual_cost = result.d7b_cost_actual_usd
-    ledger.finalize(
-        row_id,
+    settle_reservation(
+        ledger, row_id,
         actual_cost_usd=actual_cost,
-        now=response_ts,
+        billing_status=result.d7b_billing_status,
         input_tokens=result.d7b_input_tokens,
         output_tokens=result.d7b_output_tokens,
     )
@@ -226,13 +261,9 @@ def run_live(
     # Write CriticResult artifact on ALL status values (ok, d7a_error,
     # d7b_error, both_error). The error path is forensically valuable:
     # null scores, populated supporting measures, error signature.
-    critic_dir = artifacts_root / f"batch_{batch_uuid}" / "critic"
     critic_dir.mkdir(parents=True, exist_ok=True)
-    result_path = critic_dir / f"call_{position:04d}_critic_result.json"
-    result_path.write_text(
-        json.dumps(result_dict, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    with result_path.open("x", encoding="utf-8") as handle:
+        json.dump(result_dict, handle, indent=2, ensure_ascii=False)
     print(f"[stage2a] result written to {result_path}")
 
     # Collect raw payload file paths for the meta-record.
@@ -293,12 +324,10 @@ def run_live(
         "refusal_scan_result": refusal_scan_result,
     }
 
-    LIVE_CALL_RECORD_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LIVE_CALL_RECORD_PATH.write_text(
-        json.dumps(live_call_record, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    print(f"[stage2a] live call record written to {LIVE_CALL_RECORD_PATH}")
+    call_record_path.parent.mkdir(parents=True, exist_ok=True)
+    with call_record_path.open("x", encoding="utf-8") as handle:
+        json.dump(live_call_record, handle, indent=2, ensure_ascii=False)
+    print(f"[stage2a] live call record written to {call_record_path}")
 
     return result_dict
 
@@ -341,9 +370,13 @@ def main() -> None:
     parser.add_argument(
         "--ledger-path",
         type=Path,
-        default=LEDGER_PATH,
-        help="Path to spend ledger SQLite.",
+        default=None,
+        help="Spend ledger SQLite (stub runs default to an isolated ledger).",
     )
+    parser.add_argument("--output-root", type=Path, default=None,
+                        help="Output root (stub default: dryrun_payloads/dryrun_stage2a).")
+    parser.add_argument("--call-record-path", type=Path, default=None,
+                        help="New call metadata path; existing files are refused.")
     args = parser.parse_args()
 
     result = run_live(
@@ -352,6 +385,8 @@ def main() -> None:
         confirm_live=args.confirm_live,
         artifacts_root=args.artifacts_root,
         ledger_path=args.ledger_path,
+        output_root=args.output_root,
+        call_record_path=args.call_record_path,
     )
 
     print(f"\n[stage2a] critic_status={result['critic_status']}, "

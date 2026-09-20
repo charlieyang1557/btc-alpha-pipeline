@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.floor_fixtures import with_window_positions
+
 import scripts.patha_run_verdict as rv
 
 
@@ -77,7 +79,7 @@ def _fake_backtest_result(**kwargs):
         }
     r.start_date = r.equity_curve.index[0].to_pydatetime()
     r.end_date = r.equity_curve.index[-1].to_pydatetime()
-    return r
+    return with_window_positions(r, kwargs)
 
 
 def _tiny_features(tmp_path) -> str:
@@ -226,7 +228,7 @@ def test_run_verdict_integration_mocked_engine(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _train_mock(n_episodes: int, n_bars: int = 4000):
+def _train_mock(n_episodes: int, n_bars: int = 4000, **kwargs):
     """A mock engine returning a TRAIN-window result with `n_episodes` long episodes.
 
     Each episode is a single 1-bar long trade, disjoint from the next (one flat
@@ -254,7 +256,7 @@ def _train_mock(n_episodes: int, n_bars: int = 4000):
     r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
     r.start_date = idx[0].to_pydatetime()
     r.end_date = idx[-1].to_pydatetime()
-    return r
+    return with_window_positions(r, kwargs)
 
 
 def test_compute_train_floors_h1_eligible_at_200_episodes():
@@ -263,7 +265,7 @@ def test_compute_train_floors_h1_eligible_at_200_episodes():
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(250),
+        run_backtest_fn=lambda **kw: _train_mock(250, **kw),
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -276,7 +278,7 @@ def test_compute_train_floors_h1_under_floor_is_indeterminate():
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(50),  # < 200
+        run_backtest_fn=lambda **kw: _train_mock(50, **kw),  # < 200
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -290,7 +292,7 @@ def test_compute_train_floors_h2_uses_zero_fraction_and_trade_count():
 
     floors = rv.compute_train_floors(
         hypotheses={"H2": build_h2_dsl(), "H3": build_h3_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(300),
+        run_backtest_fn=lambda **kw: _train_mock(300, **kw),
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -333,7 +335,7 @@ def test_compute_train_floors_h2_eligible_when_mostly_long():
         r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     floors = rv.compute_train_floors(
         hypotheses={"H2": build_h2_dsl(), "H3": build_h3_dsl()},
@@ -397,7 +399,7 @@ def test_compute_train_floors_h1_excludes_window_gap_boundary_episode():
         r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
@@ -436,7 +438,7 @@ def test_compute_funding_marginal_pairs_gated_and_baseline_on_forward_bars():
         r.metrics = {"sharpe_ratio": 0.0, "total_trades": 0}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     gated_equities = {"H1": gated_eq}
     marg = rv.compute_funding_marginal(

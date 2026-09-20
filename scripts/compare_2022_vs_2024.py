@@ -234,6 +234,10 @@ class ComparisonResult:
     output_dir: Path
 
 
+from scripts.evaluation_artifacts import atomic_report, validate_run, validate_filtered_source
+
+
+@atomic_report(source_keys=("audit_v1_dir", "audit_2024_v1_dir", "audit_2024_v1_filtered_dir"))
 def apply_2022_vs_2024_comparison(
     *,
     audit_v1_dir: Path,
@@ -263,18 +267,6 @@ def apply_2022_vs_2024_comparison(
     output_dir = Path(output_dir)
 
     # Overwrite protection.
-    if output_dir.exists():
-        try:
-            non_empty = any(output_dir.iterdir())
-        except OSError:
-            non_empty = True
-        if non_empty:
-            if not force:
-                raise FileExistsError(
-                    f"Output dir {output_dir} exists and is non-empty. "
-                    f"Pass force=True or use a different output path."
-                )
-            shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load three artifact sets.
@@ -303,6 +295,13 @@ def apply_2022_vs_2024_comparison(
             f"{sorted(filtered_extras)[:5]}. Filter is post-evaluation "
             f"selection; filtered set must be a subset of audit_2024_v1."
         )
+
+    if audit_v1_dir.resolve() == audit_2024_v1_dir.resolve():
+        raise ValueError("Distinct regimes require distinct source runs")
+    validate_run(audit_v1_dir, expected_regime="v2.regime_holdout")
+    validate_run(audit_2024_v1_dir, expected_regime="v2.validation")
+    validate_run(audit_2024_v1_filtered_dir, expected_regime="v2.validation")
+    validate_filtered_source(audit_2024_v1_dir, audit_2024_v1_filtered_dir)
 
     # Build per-candidate rows.
     filtered_hashes = set(art_24f)

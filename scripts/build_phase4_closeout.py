@@ -91,7 +91,10 @@ def load_cohort_a_membership(reference_csv: Path) -> dict[str, str]:
     membership: dict[str, str] = {}
     with reference_csv.open("r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            membership[row["hypothesis_hash"]] = classify_stratum(row["theme"])
+            candidate_hash = row["hypothesis_hash"]
+            if not candidate_hash or candidate_hash in membership:
+                raise ValueError(f"Invalid or duplicate cohort membership: {candidate_hash}")
+            membership[candidate_hash] = classify_stratum(row["theme"])
     return membership
 
 
@@ -114,10 +117,8 @@ def derive_counts_per_stratum(
     members in stratum, not total candidates with usable data).
 
     Counting rules:
-      - Total per stratum: every row whose hypothesis_hash is in
-        membership (rows for hashes NOT in membership are skipped —
-        defensive against stray rows; in practice the runner produces
-        exactly the cohort_a 39 rows so the skip path is never taken).
+      - Total per stratum: exactly one row for every hypothesis_hash in membership;
+        duplicate, missing, or unexpected candidates are rejected.
       - Positive per stratum: rows where holdout_sharpe parses as a
         finite float > 0.
 
@@ -128,12 +129,18 @@ def derive_counts_per_stratum(
         "A": {"positive": 0, "total": 0},
         "B": {"positive": 0, "total": 0},
     }
+    if any(stratum not in counts for stratum in membership.values()):
+        raise ValueError("Unexpected stratum in membership")
+    seen = set()
     with csv_path.open("r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             h = row.get("hypothesis_hash") or ""
             stratum = membership.get(h)
+            if h in seen:
+                raise ValueError(f"duplicate candidate in forward results: {h}")
             if stratum is None:
-                continue
+                raise ValueError(f"unexpected candidate outside membership: {h}")
+            seen.add(h)
             counts[stratum]["total"] += 1
             sharpe_str = (row.get("holdout_sharpe") or "").strip()
             if sharpe_str == "":
@@ -146,6 +153,8 @@ def derive_counts_per_stratum(
                 continue
             if v > 0:
                 counts[stratum]["positive"] += 1
+    if seen != set(membership):
+        raise ValueError(f"missing candidates from membership: {sorted(set(membership) - seen)}")
     return counts
 
 
@@ -232,6 +241,8 @@ def build_per_cost_block(
 ) -> dict[int, dict[str, Any]]:
     """For each cost in COST_BPS_LIST, derive per-stratum counts +
     capture summary metadata."""
+    if sum(v == "A" for v in membership.values()) != STRATUM_A_N or sum(v == "B" for v in membership.values()) != STRATUM_B_N:
+        raise ValueError("Cohort membership must preserve locked denominators A=22, B=17")
     out: dict[int, dict[str, Any]] = {}
     for bps in COST_BPS_LIST:
         run_dir = output_root / f"phase4_forward_2026_{bps:02d}bps_v1"
@@ -256,6 +267,9 @@ def render_closeout_md(
     per_cost: dict[int, dict[str, Any]],
     head_sha: str,
 ) -> str:
+    for block in per_cost.values():
+        if block["counts"]["A"]["total"] != STRATUM_A_N or block["counts"]["B"]["total"] != STRATUM_B_N:
+            raise ValueError("Closeout requires locked denominators A=22, B=17")
     fifteen = per_cost[SUCCESS_CRITERION_COST_BPS]
     a_eval = evaluate_stratum(
         k=fifteen["counts"]["A"]["positive"],

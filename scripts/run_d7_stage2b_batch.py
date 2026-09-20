@@ -45,6 +45,7 @@ from agents.critic.d7b_prompt import (  # noqa: E402
 from agents.critic.d7b_stub import StubD7bBackend  # noqa: E402
 from agents.critic.orchestrator import run_critic  # noqa: E402
 from agents.critic.replay import reconstruct_batch_context_at_position  # noqa: E402
+from agents.orchestrator.request_budget import settle_reservation
 from agents.orchestrator.budget_ledger import BudgetLedger  # noqa: E402
 
 
@@ -93,6 +94,10 @@ DRYRUN_ROOT: Path = Path("dryrun_payloads/dryrun_stage2b")
 
 class Stage2bStartupError(RuntimeError):
     """Raised when a pre-fire gate fails; maps to exit code 1."""
+
+
+class Stage2bBudgetError(RuntimeError):
+    """The next request could not be reserved; preserve the partial sequence."""
 
 
 # ---------------------------------------------------------------------------
@@ -933,7 +938,7 @@ def _run_one_call(
     # HG15 — always persist prompt (forensic preservation).
     critic_dir = _critic_dir(config.raw_payload_root, STAGE2B_BATCH_UUID)
     prompt_path = critic_dir / f"call_{position:04d}_prompt.txt"
-    prompt_path.write_text(prompt_text, encoding="utf-8")
+
 
     # Backend + estimated cost.
     if config.backend_factory is not None:
@@ -961,18 +966,32 @@ def _run_one_call(
 
     # Ledger pre-charge (HG13).
     api_call_kind = config.api_call_kind_override or f"d7b_critic_{backend_label}"
-    row_id = ledger.write_pending(
+    estimator = getattr(backend, "reservation_cost_usd", None)
+    if callable(estimator):
+        estimated_cost = estimator(dsl, theme, batch_context)
+    # The live backend writes an exclusive prompt before its transport call.
+    # Stub/injected backends without raw retention leave ownership here.
+    if getattr(backend, "preserves_raw_payloads", False) is not True:
+        with prompt_path.open("x", encoding="utf-8") as handle:
+            handle.write(prompt_text)
+
+    row_id = ledger.reserve(
         batch_id=STAGE2B_BATCH_UUID,
         api_call_kind=api_call_kind,
         backend_kind="d7b_critic",
         call_role="critique",
         estimated_cost_usd=estimated_cost,
+        budget_scope=f"d7_stage2b:{STAGE2B_BATCH_UUID}",
+        scope_cap_usd=STAGE2B_TOTAL_COST_CAP_USD,
         now=request_ts,
         notes=(
             f"Stage 2b {backend_label}, position={position}, "
             f"firing_order={candidate['firing_order']}"
         ),
     )
+    if row_id is None:
+        raise Stage2bBudgetError("budget cap: cannot afford critic request reservation")
+
 
     # Fire.
     result = run_critic(dsl, theme, batch_context, backend)
@@ -981,10 +1000,10 @@ def _run_one_call(
     actual_cost = float(result.d7b_cost_actual_usd or 0.0)
 
     # Finalize ledger.
-    ledger.finalize(
-        row_id,
+    settle_reservation(
+        ledger, row_id,
         actual_cost_usd=actual_cost,
-        now=response_ts,
+        billing_status=result.d7b_billing_status,
         input_tokens=result.d7b_input_tokens,
         output_tokens=result.d7b_output_tokens,
     )
@@ -1128,6 +1147,11 @@ def run_stage2b(config: Stage2bConfig) -> dict:
                 config.sleep_fn(STAGE2B_INTER_CALL_SLEEP_SECONDS)
                 inter_call_sleep_elapsed = time.monotonic() - t_before
 
+    except Stage2bBudgetError as exc:
+        sequence_aborted = True
+        abort_reason = "budget_cap_exceeded"
+        abort_at_call_index = len(per_call_records) + 1
+        print(f"[stage2b] budget abort: {exc}", file=sys.stderr)
     except Stage2bStartupError as exc:
         # HG6b template drift (mid-sequence) — record + re-raise after write.
         sequence_aborted = True

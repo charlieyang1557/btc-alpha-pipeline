@@ -50,6 +50,7 @@ class Momentum(BaseStrategy):
         return self.p.lookback_period
 
     def __init__(self) -> None:
+        super().__init__()
         self.pct_change = bt.indicators.PctChange(
             self.data.close, period=self.p.lookback_period
         )
@@ -59,9 +60,12 @@ class Momentum(BaseStrategy):
 
         PctChange returns decimal (e.g., 0.02 for +2%).
         """
+        if self._pending_order is not None:
+            return
+
         ret = self.pct_change[0]
 
         if ret > self.p.entry_threshold and not self.position:
-            self.buy()
+            self._pending_order = self.buy()
         elif ret < self.p.exit_threshold and self.position:
-            self.close()
+            self._pending_order = self.close()

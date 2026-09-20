@@ -28,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 import time
 from datetime import datetime, timezone
@@ -41,12 +40,9 @@ import pandas as pd
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging, redact_url
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -104,7 +100,7 @@ def create_exchange(
             "http": proxy_url,
             "https": proxy_url,
         }
-        logger.info("Using proxy: %s", proxy_url)
+        logger.info("Using proxy: %s", redact_url(proxy_url))
 
     exchange_class = getattr(ccxt, exchange_id)
     exchange = exchange_class(config)
@@ -421,6 +417,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be fetched")
     args = parser.parse_args()
 
+    if args.pair != "BTCUSDT" or getattr(args, "interval", "1h") != "1h" or getattr(args, "exchange", "binance") != "binance":
+        raise ValueError("This dataset supports only BTCUSDT, 1h, Binance global")
+
     # Map pair format: BTCUSDT → BTC/USDT
     symbol = f"{args.pair[:3]}/{args.pair[3:]}" if "/" not in args.pair else args.pair
 
@@ -443,8 +442,12 @@ def main() -> int:
         print(f"Would fetch {symbol} {args.interval} from {since_ts} to now")
         return 0
 
-    exchange = create_exchange(args.exchange, proxy=args.proxy)
-    candles = fetch_all_candles(exchange, symbol, args.interval, since_ms)
+    try:
+        exchange = create_exchange(args.exchange, proxy=args.proxy)
+        candles = fetch_all_candles(exchange, symbol, args.interval, since_ms)
+    except ccxt.BaseError as exc:
+        logger.error("Exchange request failed: %s", exc)
+        return 1
 
     if not candles:
         logger.info("No new candles available")

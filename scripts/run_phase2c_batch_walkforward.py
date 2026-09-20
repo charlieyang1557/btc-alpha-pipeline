@@ -220,17 +220,16 @@ def _extract_one_candidate(
     theme = call.get("theme", "unknown")
     hypothesis_hash = call.get("hypothesis_hash")
 
-    response_path = batch_dir / f"attempt_{position:04d}_response.txt"
-    if not response_path.exists():
+    from agents.proposer.response_artifacts import load_response_text
+    try:
+        raw_text = load_response_text(batch_dir, position, call_record=call)
+    except (FileNotFoundError, ValueError) as exc:
         return ExtractionFailure(
-            position=position,
-            theme=theme,
-            hypothesis_hash=hypothesis_hash,
-            failure_kind="response_file_missing",
-            error_message=f"missing: {response_path.name}",
+            position=position, theme=theme, hypothesis_hash=hypothesis_hash,
+            failure_kind="response_file_missing" if isinstance(exc, FileNotFoundError) else "response_integrity",
+            error_message=str(exc),
         )
 
-    raw_text = response_path.read_text(encoding="utf-8")
     parse_input = _strip_markdown_fence(raw_text)
 
     try:

@@ -52,6 +52,7 @@ class VolatilityBreakout(BaseStrategy):
         return self.p.bb_period
 
     def __init__(self) -> None:
+        super().__init__()
         self.sma = bt.indicators.SMA(self.data.close, period=self.p.bb_period)
         self.std = bt.indicators.StdDev(self.data.close, period=self.p.bb_period)
 
@@ -60,9 +61,12 @@ class VolatilityBreakout(BaseStrategy):
 
         Buy on upper band breakout, exit on mean reversion to center.
         """
+        if self._pending_order is not None:
+            return
+
         upper = self.sma[0] + self.p.num_std * self.std[0]
 
         if self.data.close[0] > upper and not self.position:
-            self.buy()
+            self._pending_order = self.buy()
         elif self.data.close[0] < self.sma[0] and self.position:
-            self.close()
+            self._pending_order = self.close()

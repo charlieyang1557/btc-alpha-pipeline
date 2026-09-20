@@ -100,8 +100,66 @@ def _run_with_result(monkeypatch, tmp_path, result: CriticResult) -> dict:
         confirm_live=False,
         artifacts_root=tmp_path / "raw_payloads",
         ledger_path=tmp_path / "ledger.db",
+        output_root=tmp_path / "stub_outputs",
+        call_record_path=stage2a_live.LIVE_CALL_RECORD_PATH,
     )
     return json.loads((tmp_path / "stage2a_live_call_record.json").read_text())
+
+
+@pytest.mark.parametrize("existing_name", [
+    "call_0073_prompt.txt", "call_0073_response.json", "call_0073_traceback.txt",
+    "call_0073_critic_result.json", "call_0073_attempt_0_error.txt", "call_record.json",
+])
+def test_existing_call_evidence_is_rejected_before_send(
+    existing_name, monkeypatch, tmp_path, patched_replay,
+):
+    critic = tmp_path / "raw_payloads" / "batch_audit" / "critic"
+    critic.mkdir(parents=True)
+    existing = patched_replay if existing_name == "call_record.json" else critic / existing_name
+    existing.write_bytes(b"sealed evidence")
+    monkeypatch.setattr(stage2a_live, "_check_expectations_committed", lambda: (True, "test"))
+    monkeypatch.setattr(stage2a_live, "run_critic", lambda *args: pytest.fail("request sent"))
+
+    with pytest.raises(FileExistsError):
+        stage2a_live.run_live("audit", 73, confirm_live=True,
+            artifacts_root=tmp_path / "raw_payloads", ledger_path=tmp_path / "ledger.db")
+    assert existing.read_bytes() == b"sealed evidence"
+    assert not (tmp_path / "ledger.db").exists()
+
+
+def test_default_stub_outputs_preserve_live_evidence(monkeypatch, tmp_path, patched_replay):
+    monkeypatch.chdir(tmp_path)
+    live_critic = tmp_path / "raw_payloads" / "batch_audit" / "critic"
+    live_critic.mkdir(parents=True)
+    sealed = live_critic / "call_0073_critic_result.json"
+    sealed.write_bytes(b"sealed live result")
+    patched_replay.write_bytes(b"sealed live call record")
+
+    result = stage2a_live.run_live("audit", 73, artifacts_root=tmp_path / "raw_payloads")
+
+    assert result["d7b_mode"] == "stub"
+    assert sealed.read_bytes() == b"sealed live result"
+    assert patched_replay.read_bytes() == b"sealed live call record"
+    dryrun = tmp_path / "dryrun_payloads" / "dryrun_stage2a"
+    assert (dryrun / "batch_audit" / "critic" / "call_0073_critic_result.json").is_file()
+    assert not (tmp_path / "agents" / "spend_ledger.db").exists()
+
+
+@pytest.mark.parametrize("collision", ["prompt.txt", "response.json", "attempt_0_error.txt", "ledger"])
+def test_call_record_cannot_alias_backend_or_ledger_paths(
+    collision, monkeypatch, tmp_path, patched_replay,
+):
+    critic = tmp_path / "raw_payloads" / "batch_audit" / "critic"
+    ledger = tmp_path / "ledger.db"
+    record = ledger if collision == "ledger" else critic / f"call_0073_{collision}"
+    monkeypatch.setattr(stage2a_live, "_check_expectations_committed", lambda: (True, "test"))
+    monkeypatch.setattr(stage2a_live, "run_critic", lambda *args: pytest.fail("request sent"))
+
+    with pytest.raises(ValueError, match="distinct|reserved"):
+        stage2a_live.run_live("audit", 73, confirm_live=True,
+            artifacts_root=tmp_path / "raw_payloads", ledger_path=ledger,
+            call_record_path=record)
+    assert not ledger.exists()
 
 
 def test_live_call_record_populates_scan_fields_on_ok_path(

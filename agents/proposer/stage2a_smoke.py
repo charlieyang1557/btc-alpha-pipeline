@@ -20,6 +20,9 @@ Usage:
 
 from __future__ import annotations
 
+from agents.orchestrator.request_budget import settle_reservation
+from pipeline_utils.logging_utils import sanitize_log_text
+
 import argparse
 import json
 import os
@@ -101,34 +104,6 @@ def run_stage2a(*, dry_run: bool = False) -> dict:
         sys.exit(1)
     print("[Stage 2a] leakage audit: CLEAN")
 
-    # --- Budget pre-charge ---
-    ledger = BudgetLedger(LEDGER_PATH)
-    est_cost = estimate_cost_usd(estimated_input_tokens=4000, max_output_tokens=2000)
-
-    if not ledger.can_afford(
-        batch_id=batch_id,
-        estimated_cost_usd=est_cost,
-        now=now,
-        batch_cap_usd=STAGE2A_BATCH_CAP_USD,
-        monthly_cap_usd=STAGE2A_MONTHLY_CAP_USD,
-    ):
-        print(
-            f"[Stage 2a] ABORT: cannot afford estimated ${est_cost:.4f} "
-            f"(batch spent: ${ledger.batch_spent_usd(batch_id):.4f}, "
-            f"monthly: ${ledger.monthly_spent_usd(now=now):.4f})"
-        )
-        sys.exit(1)
-
-    ledger_row_id = ledger.write_pending(
-        batch_id=batch_id,
-        api_call_kind="proposer",
-        backend_kind="d6_proposer",
-        call_role="propose",
-        estimated_cost_usd=est_cost,
-        now=now,
-    )
-    print(f"[Stage 2a] pre-charge: ${est_cost:.6f} (ledger row {ledger_row_id})")
-
     # --- Select backend ---
     if dry_run:
         backend = StubProposerBackend(registry=registry, cost_per_call_usd=0.0)
@@ -142,19 +117,43 @@ def run_stage2a(*, dry_run: bool = False) -> dict:
         )
         print("[Stage 2a] backend: sonnet (live)")
 
+    # --- Budget pre-charge ---
+    ledger = BudgetLedger(LEDGER_PATH)
+    est_cost = backend.reservation_cost_usd(ctx) if isinstance(backend, SonnetProposerBackend) else 0.0
+
+    ledger_row_id = ledger.reserve(
+        batch_id=batch_id, api_call_kind="proposer",
+        backend_kind="d6_proposer", call_role="propose",
+        estimated_cost_usd=est_cost,
+        now=now,
+        batch_cap_usd=STAGE2A_BATCH_CAP_USD,
+        monthly_cap_usd=STAGE2A_MONTHLY_CAP_USD,
+    )
+    if ledger_row_id is None:
+        print(
+            f"[Stage 2a] ABORT: cannot afford estimated ${est_cost:.4f} "
+            f"(batch spent: ${ledger.batch_spent_usd(batch_id):.4f}, "
+            f"monthly: ${ledger.monthly_spent_usd(now=now):.4f})"
+        )
+        sys.exit(1)
+
+    print(f"[Stage 2a] pre-charge: ${est_cost:.6f} (ledger row {ledger_row_id})")
+
     # --- Call backend ---
     try:
         output = backend.generate(ctx)
     except Exception as exc:
         ledger.mark_crashed(ledger_row_id, now=datetime.now(timezone.utc),
-                            notes=f"generate() raised: {exc}")
-        print(f"[Stage 2a] CRASH: {exc}")
+                            notes=sanitize_log_text(f"generate() raised: {exc}"))
+        print(f"[Stage 2a] CRASH: {sanitize_log_text(exc)}")
         raise
 
     # --- Finalize ledger ---
     actual_cost = output.cost_actual_usd
-    ledger.finalize(ledger_row_id, actual_cost_usd=actual_cost,
-                    now=datetime.now(timezone.utc))
+    settle_reservation(ledger, ledger_row_id, actual_cost_usd=actual_cost,
+                       billing_status=output.telemetry.get("billing_status", "confirmed"),
+                       input_tokens=output.telemetry.get("input_tokens"),
+                       output_tokens=output.telemetry.get("output_tokens"))
     print(f"[Stage 2a] actual_cost: ${actual_cost:.6f}")
     print(f"[Stage 2a] estimated_cost: ${est_cost:.6f}")
     print(f"[Stage 2a] cost delta: ${actual_cost - est_cost:.6f}")

@@ -1,5 +1,7 @@
 # Equities Long-Only Confirmatory Backtest — Pre-Registration DESIGN (DRAFT v2)
 
+**2026-09-17 audit addendum:** Before LOCK, apply the [statistical and data corrections](../../operations/AUDIT_ERRATA_2026-09-17.md). In particular, §3.5's “DSR-deflated alpha t” is undefined, §3.10 requires historical sector evidence, and §4's below-bar outcome needs an uncertainty-aware decision. This draft remains unapproved.
+
 **Status:** DRAFT v2 (2-leg findings folded 2026-07-02) — pre-registration **NOT yet locked**. Awaiting Charlie review + a LOCK register. **Authorizes nothing**; the actual backtest RUN is a separate future Charlie register, **gated on Gate-1 data resolution** (WRDS, or a clean retail fallback per the spot-check protocol).
 **Date:** 2026-06-15 UTC (v1); 2026-07-02 UTC (v2 fold)
 **Branch:** `equities-data-feasibility-scoping`

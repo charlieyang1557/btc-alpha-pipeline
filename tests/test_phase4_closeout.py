@@ -299,8 +299,8 @@ def test_derive_counts_empty_sharpe_counts_in_total_only(tmp_path):
     assert counts["B"]["total"] == 1
 
 
-def test_derive_counts_skips_rows_not_in_membership(tmp_path):
-    """Defensive: rows whose hash is not in cohort_a reference are skipped."""
+def test_derive_counts_rejects_rows_not_in_membership(tmp_path):
+    """Stray rows invalidate cohort identity rather than disappearing silently."""
     csv_path = _write_synthetic_holdout_csv(
         tmp_path / "holdout_results.csv",
         rows=[
@@ -313,11 +313,8 @@ def test_derive_counts_skips_rows_not_in_membership(tmp_path):
         ],
     )
     membership = {"y" * 16: "A"}  # stranger NOT in membership
-    counts = derive_counts_per_stratum(csv_path, membership)
-    assert counts["A"]["positive"] == 1
-    assert counts["A"]["total"] == 1
-    assert counts["B"]["positive"] == 0
-    assert counts["B"]["total"] == 0
+    with pytest.raises(ValueError, match="unexpected candidate"):
+        derive_counts_per_stratum(csv_path, membership)
 
 
 def test_derive_counts_nan_string_is_not_positive(tmp_path):

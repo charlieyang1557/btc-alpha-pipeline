@@ -208,18 +208,36 @@ class Cell:
     n_star: int
 
 
-def _load_real_returns0() -> tuple[np.ndarray, float]:
-    """Load the canonical BTC 1h log-returns, demeaned ONCE by the global mean.
+def _load_real_returns0(ppy: int = 8760) -> tuple[np.ndarray, float]:
+    """Cadence-specific empirical log returns, globally demeaned once.
 
-    SOURCE = the full canonical return distribution (all bars), NOT a designated
-    split — this samples the return distribution, it does not evaluate on a split.
+    Hourly closes are labeled at candle end (open_time_utc + one hour).
+    Daily closes are at UTC midnight, using only complete 24-hour days and
+    adjacent daily boundaries. Missing prices/bars never become longer-horizon
+    returns. This diagnostic samples the full distribution, not a research split.
     """
     import pandas as pd
 
-    df = pd.read_parquet(RAW_RETURNS_PATH, columns=["close"])
-    r = np.log(df["close"].to_numpy())
-    r = np.diff(r)
-    r = r[np.isfinite(r)]
+    if ppy not in (8760, 365):
+        raise ValueError("Empirical cadence must be hourly (8760) or daily (365)")
+    df = pd.read_parquet(RAW_RETURNS_PATH, columns=["open_time_utc", "close"])
+    index = pd.DatetimeIndex(pd.to_datetime(df["open_time_utc"], utc=True))
+    if index.has_duplicates or not index.is_monotonic_increasing:
+        raise ValueError("Empirical return timestamps must be unique and sorted")
+    if not (index == index.floor("h")).all():
+        raise ValueError("Empirical hourly bars must align to UTC hours")
+    prices = pd.Series(df["close"].to_numpy(dtype=float), index=index + pd.Timedelta(hours=1))
+    prices = prices.where(np.isfinite(prices) & (prices > 0))
+    cadence = pd.Timedelta(hours=1)
+    if ppy == 365:
+        daily = prices.resample("1D", closed="right", label="right").agg(["count", "last"])
+        prices = daily["last"].where(daily["count"] == 24)
+        cadence = pd.Timedelta(days=1)
+    returns = np.log(prices).diff()
+    consecutive = prices.index.to_series().diff() == cadence
+    r = returns[consecutive & np.isfinite(returns)].to_numpy()
+    if len(r) < 2:
+        raise ValueError("Not enough finite consecutive empirical returns")
     sigma_src = float(r.std(ddof=0))
     return r - r.mean(), sigma_src
 
@@ -248,7 +266,7 @@ def _sharpe_targets(n_star: int, T: int, ppy: int) -> list[tuple[str, float]]:
 def run_validation(m: int = DEFAULT_M, seed: int = DEFAULT_SEED) -> dict:
     """Full MC sweep: arms x cells x sharpe-targets -> detection rates."""
     rng = np.random.default_rng(seed)
-    source0, sigma_src = _load_real_returns0()
+    sources = {ppy: _load_real_returns0(ppy=ppy) for ppy in (8760, 365)}
     cells = [
         Cell("iid_gaussian", 2527, 8760, 1),
         Cell("iid_gaussian", 2527, 8760, 3),
@@ -267,8 +285,11 @@ def run_validation(m: int = DEFAULT_M, seed: int = DEFAULT_SEED) -> dict:
             if c.arm == "iid_gaussian":
                 inject = lambda r, _pb=sr_pb, _T=c.T: inject_iid_gaussian(_T, _pb, r)
             else:
+                source0, sigma_src = sources[c.ppy]
+                # Preserve the same expected 24-hour dependence horizon.
+                block_len = DEFAULT_BLOCK_LEN if c.ppy == 8760 else 1
                 inject = lambda r, _pb=sr_pb, _T=c.T: inject_bootstrap(
-                    source0, sigma_src, _T, _pb, r
+                    source0, sigma_src, _T, _pb, r, block_len=block_len
                 )
             res = detection_rate(inject, ss, c.T, m, rng)
             rows.append({
@@ -290,6 +311,8 @@ def run_validation(m: int = DEFAULT_M, seed: int = DEFAULT_SEED) -> dict:
             "M": m,
             "seed": seed,
             "block_len_hours": DEFAULT_BLOCK_LEN,
+            "daily_block_len_days": 1,
+            "daily_timestamp_convention": "UTC midnight close of complete 24-hour day",
             "Z_PASS": Z_PASS,
             "obs_moments": {"gamma3": OBS_G3, "gamma4": OBS_G4},
         },

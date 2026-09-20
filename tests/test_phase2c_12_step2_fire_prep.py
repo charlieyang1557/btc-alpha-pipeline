@@ -384,7 +384,7 @@ def _critic_pending_rows(ledger_path: Path):
 def test_live_critic_writes_pending_before_run_critic(
     small_batch, tmp_ledger, tmp_payloads,
 ):
-    """For live D7b mode, ledger.write_pending MUST be called BEFORE
+    """For live D7b mode, ledger.reserve MUST be called BEFORE
     run_critic for each Critic call.
 
     Sequencing constraint per PHASE2C_3 + PHASE2C_5 carry-forward
@@ -396,16 +396,19 @@ def test_live_critic_writes_pending_before_run_critic(
     fake_live = _FakeLiveD7bBackend()
 
     call_order: list[str] = []
-    real_write_pending = BudgetLedger.write_pending
+    real_reserve = BudgetLedger.reserve
     real_run_critic_module = importlib.import_module(
         "agents.critic.orchestrator"
     )
     real_run_critic = real_run_critic_module.run_critic
 
-    def _spy_write_pending(self, *args, **kwargs):
+    def _spy_reserve(self, *args, **kwargs):
+        row_id = real_reserve(self, *args, **kwargs)
         if kwargs.get("backend_kind") == BACKEND_KIND_D7B_CRITIC:
-            call_order.append("write_pending_critic")
-        return real_write_pending(self, *args, **kwargs)
+            assert row_id is not None
+            assert any(row["id"] == row_id and row["status"] == "pending" for row in _critic_pending_rows(tmp_ledger))
+            call_order.append("reserve_critic")
+        return row_id
 
     def _spy_run_critic(*args, **kwargs):
         call_order.append("run_critic")
@@ -416,7 +419,7 @@ def test_live_critic_writes_pending_before_run_critic(
     # source module ``agents.critic.orchestrator.run_critic`` BEFORE the
     # import statement runs ensures the local binding picks up the spy.
     with patch.object(
-        BudgetLedger, "write_pending", _spy_write_pending,
+        BudgetLedger, "reserve", _spy_reserve,
     ), patch(
         "agents.critic.orchestrator.run_critic", _spy_run_critic,
     ):
@@ -430,18 +433,16 @@ def test_live_critic_writes_pending_before_run_critic(
             _d7b_backend=fake_live,
         )
 
-    # Assert at least one critic write_pending fired AND it preceded
+    # Assert at least one critic reservation fired AND it preceded
     # the corresponding run_critic call (interleaved order: each critic
-    # call must have its write_pending strictly before its run_critic).
+    # call must have its reservation strictly before its run_critic).
     pairs = [c for c in call_order if c in (
-        "write_pending_critic", "run_critic",
+        "reserve_critic", "run_critic",
     )]
-    assert "write_pending_critic" in pairs
+    assert "reserve_critic" in pairs
     assert "run_critic" in pairs
-    # First write_pending_critic must come before first run_critic.
-    first_wp = pairs.index("write_pending_critic")
-    first_rc = pairs.index("run_critic")
-    assert first_wp < first_rc
+    assert pairs == [event for _ in range(len(pairs) // 2)
+                     for event in ("reserve_critic", "run_critic")]
 
 
 def test_live_critic_pending_row_schema(

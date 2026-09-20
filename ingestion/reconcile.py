@@ -18,7 +18,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,12 +31,9 @@ from ingestion.validators import save_report, validate_ohlcv
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -332,7 +328,9 @@ def main() -> int:
     archive_file(existing_path)
 
     # Save merged result
-    merged_df.to_parquet(existing_path, engine="pyarrow", index=False)
+    from pipeline_utils.files import atomic_write_parquet
+
+    atomic_write_parquet(merged_df, existing_path)
     logger.info("Saved %d rows to %s", len(merged_df), existing_path)
 
     return 0

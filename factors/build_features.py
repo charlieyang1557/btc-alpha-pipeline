@@ -19,28 +19,28 @@ Hard rules (enforced here, see PHASE2_BLUEPRINT.md D1):
 from __future__ import annotations
 
 import argparse
+import hashlib
+import platform
 import json
-import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from factors.registry import FactorRegistry, compute_feature_version, get_registry
+from factors.registry import FactorRegistry, compute_feature_version, compute_transformation_version, get_registry
+from pipeline_utils.files import staged_parquet
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAW_PATH = PROJECT_ROOT / "data" / "raw" / "btcusdt_1h.parquet"
@@ -53,6 +53,80 @@ METADATA_KEY_FEATURE_VERSION = b"feature_version"
 METADATA_KEY_BUILT_AT = b"built_at_utc"
 METADATA_KEY_SOURCE = b"source_parquet"
 METADATA_KEY_FACTOR_NAMES = b"factor_names"
+METADATA_KEY_PROVENANCE = b"build_provenance_v2"
+
+
+def _source_identity(path: Path | None) -> dict:
+    if path is None:
+        return {"path": None, "available": False, "sha256": None}
+    path = Path(path).resolve()
+    if not path.exists():
+        return {"path": str(path), "available": False, "sha256": None}
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return {"path": str(path), "available": True, "sha256": digest.hexdigest()}
+
+
+def compute_build_provenance(
+    raw_path: Path, registry: FactorRegistry, *,
+    funding_path: Path | None = DEFAULT_FUNDING_PATH,
+    markprice_path: Path | None = DEFAULT_MARKPRICE_PATH,
+    oi_path: Path | None = DEFAULT_OI_PATH,
+) -> dict:
+    """Record content identities for every consumed source, including absence."""
+    sources = {"ohlcv": _source_identity(raw_path)}
+    for source, path in (("funding", funding_path), ("basis", markprice_path), ("oi", oi_path)):
+        if registry.list_names(input_source=source):
+            sources[source] = _source_identity(path)
+    return {
+        "schema": 2, "sources": sources,
+        "transformation_version": compute_transformation_version(registry),
+        "runtime": {"python": platform.python_version(), "pandas": pd.__version__,
+                    "numpy": np.__version__, "pyarrow": pa.__version__},
+    }
+
+
+def _cache_is_current(path: Path, feature_version: str, provenance: dict) -> bool:
+    if not path.exists():
+        return False
+    metadata = pq.read_metadata(path).metadata or {}
+    if METADATA_KEY_PROVENANCE not in metadata:
+        raise ValueError(
+            "Legacy feature cache has no input/helper provenance. Explicit rebuild "
+            "required: use build_features() or --force-rebuild with the intended "
+            "output path. Preserve sealed artifacts in their original location."
+        )
+    try:
+        stored = json.loads(metadata[METADATA_KEY_PROVENANCE])
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid feature provenance; explicit rebuild required") from exc
+    return (metadata.get(METADATA_KEY_FEATURE_VERSION, b"").decode() == feature_version
+            and stored == provenance)
+
+
+
+def _assert_output_separate(output: Path, *sources: Path | None) -> None:
+    output = Path(output)
+    for source in sources:
+        if source is None:
+            continue
+        source = Path(source)
+        if output.resolve() == source.resolve() or (output.exists() and source.exists() and output.samefile(source)):
+            raise ValueError(f"Feature output must not alias an input source: {source}")
+
+
+def _assert_time_axis(frame: pd.DataFrame, label: str) -> None:
+    if "open_time_utc" not in frame:
+        raise ValueError(f"{label}: missing open_time_utc")
+    values = frame["open_time_utc"]
+    if not isinstance(values.dtype, pd.DatetimeTZDtype) or str(values.dt.tz) != "UTC":
+        raise ValueError(f"{label}: timestamps must be timezone-aware UTC")
+    if values.isna().any() or not values.is_unique:
+        raise ValueError(f"{label}: timestamps must be non-null and unique (no duplicates)")
+    if not values.is_monotonic_increasing:
+        raise ValueError(f"{label}: timestamps must be sorted")
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +314,11 @@ def build_features_df(
     is consistent. The production build raises if OI is missing while OI factors
     are registered.
     """
+    if raw_df.empty:
+        raise ValueError("Raw OHLCV data must not be empty")
+    for label, frame in (("raw", raw_df), ("funding", funding_df), ("markprice", markprice_df), ("oi", oi_df)):
+        if frame is not None:
+            _assert_time_axis(frame, label)
     ohlcv_names = registry.list_names(input_source="ohlcv")
     funding_names = registry.list_names(input_source="funding")
     basis_names = registry.list_names(input_source="basis")
@@ -384,6 +463,8 @@ def build_features_df(
                 f"Duplicate open_time_utc in oi_feat?"
             )
 
+    if not out["open_time_utc"].reset_index(drop=True).equals(raw_df["open_time_utc"].reset_index(drop=True)):
+        raise ValueError("Feature timestamp coverage differs from consumed OHLCV")
     return out
 
 
@@ -392,6 +473,7 @@ def write_features_parquet(
     output_path: Path,
     feature_version: str,
     source_parquet: Path,
+    *, provenance: dict | None = None,
 ) -> None:
     """Write the factor parquet with feature_version metadata embedded."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -410,8 +492,11 @@ def write_features_parquet(
         factor_names, separators=(",", ":")
     ).encode("utf-8")
 
+    if provenance is not None:
+        existing_meta[METADATA_KEY_PROVENANCE] = json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
     table = table.replace_schema_metadata(existing_meta)
-    pq.write_table(table, output_path, compression="snappy")
+    with staged_parquet(output_path) as staging:
+        pq.write_table(table, staging, compression="snappy")
     logger.info(
         "Wrote %s (feature_version=%s, built_at=%s, factors=%d)",
         output_path,
@@ -467,6 +552,8 @@ def build_features(
     if registry is None:
         registry = get_registry()
 
+    _assert_output_separate(output_path, raw_path, funding_path, markprice_path, oi_path)
+    provenance = compute_build_provenance(raw_path, registry, funding_path=funding_path, markprice_path=markprice_path, oi_path=oi_path)
     raw_df = load_raw_ohlcv(raw_path)
     funding_df = None
     if registry.list_names(input_source="funding"):
@@ -514,7 +601,9 @@ def build_features(
         oi_df=oi_df,
     )
     feature_version = compute_feature_version(registry)
-    write_features_parquet(features_df, output_path, feature_version, raw_path)
+    if provenance != compute_build_provenance(raw_path, registry, funding_path=funding_path, markprice_path=markprice_path, oi_path=oi_path):
+        raise ValueError("Feature sources changed during build; retry on a stable snapshot")
+    write_features_parquet(features_df, output_path, feature_version, raw_path, provenance=provenance)
     return output_path
 
 
@@ -537,10 +626,12 @@ def load_features_or_rebuild(
     if registry is None:
         registry = get_registry()
 
+    _assert_output_separate(features_path, raw_path, funding_path, markprice_path, oi_path)
     live_version = compute_feature_version(registry)
     stored_version = read_feature_version(features_path)
 
-    if stored_version != live_version:
+    provenance = compute_build_provenance(raw_path, registry, funding_path=funding_path, markprice_path=markprice_path, oi_path=oi_path)
+    if not _cache_is_current(features_path, live_version, provenance):
         logger.info(
             "Feature parquet missing or stale (stored=%s, live=%s) — rebuilding.",
             (stored_version or "<none>")[:12],
@@ -555,7 +646,14 @@ def load_features_or_rebuild(
             oi_path=oi_path,
         )
 
-    return pd.read_parquet(features_path)
+    result = pd.read_parquet(features_path)
+    _assert_time_axis(result, "cached features")
+    raw_times = load_raw_ohlcv(raw_path)["open_time_utc"]
+    if not result["open_time_utc"].reset_index(drop=True).equals(raw_times.reset_index(drop=True)):
+        raise ValueError("Cached feature timestamp coverage differs from consumed OHLCV")
+    if provenance != compute_build_provenance(raw_path, registry, funding_path=funding_path, markprice_path=markprice_path, oi_path=oi_path):
+        raise ValueError("Feature sources changed during cache read; retry on a stable snapshot")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -634,11 +732,15 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns a process exit code (0 on success)."""
     args = _parse_args(argv)
 
+    if args.pair != "BTCUSDT" or args.interval != "1h":
+        raise ValueError("Feature dataset supports only BTCUSDT and 1h")
+    _assert_output_separate(args.output, args.raw, args.funding, args.markprice, args.oi)
     registry = get_registry()
     live_version = compute_feature_version(registry)
     stored_version = read_feature_version(args.output)
 
-    if not args.force_rebuild and stored_version == live_version:
+    provenance = compute_build_provenance(args.raw, registry, funding_path=args.funding, markprice_path=args.markprice, oi_path=args.oi)
+    if not args.force_rebuild and _cache_is_current(args.output, live_version, provenance):
         logger.info(
             "Feature parquet up to date (feature_version=%s). No action.",
             live_version[:12],
@@ -701,7 +803,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    write_features_parquet(features_df, args.output, live_version, args.raw)
+    if provenance != compute_build_provenance(args.raw, registry, funding_path=args.funding, markprice_path=args.markprice, oi_path=args.oi):
+        raise ValueError("Feature sources changed during build; retry on a stable snapshot")
+    write_features_parquet(features_df, args.output, live_version, args.raw, provenance=provenance)
     return 0
 
 

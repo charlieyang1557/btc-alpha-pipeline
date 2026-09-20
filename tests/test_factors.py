@@ -781,7 +781,10 @@ class TestStaleParquetForceRebuild:
         out_path = tmp_path / "features.parquet"
 
         # Write with a FAKE stale version.
-        write_features_parquet(features_df, out_path, "stale_version_abc", raw_path)
+        from factors.build_features import compute_build_provenance
+        provenance = compute_build_provenance(raw_path, registry, funding_path=funding_path,
+                                              markprice_path=None, oi_path=None)
+        write_features_parquet(features_df, out_path, "stale_version_abc", raw_path, provenance=provenance)
 
         # Now load_features_or_rebuild should detect mismatch and rebuild.
         # markprice_path=None: no markprice in this hermetic test; basis columns

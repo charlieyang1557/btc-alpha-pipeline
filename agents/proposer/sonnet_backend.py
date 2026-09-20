@@ -50,6 +50,9 @@ from agents.proposer.prompt_builder import (
 )
 from agents.proposer.stub_backend import classify_raw_json
 from factors.registry import FactorRegistry, get_registry
+from agents.orchestrator.request_budget import input_token_bound
+from agents.proposer.response_artifacts import selected_response_metadata
+from pipeline_utils.logging_utils import sanitize_log_text
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +124,8 @@ def _write_prompt_payload(
 ) -> Path:
     d = _payload_dir(base_dir, batch_id)
     path = d / f"attempt_{attempt_k:04d}_prompt.txt"
-    path.write_text(prompt_text, encoding="utf-8")
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(prompt_text)
     return path
 
 
@@ -138,7 +142,8 @@ def _write_response_payload(
         path = d / f"attempt_{attempt_k:04d}_retry_{retry}_response.txt"
     else:
         path = d / f"attempt_{attempt_k:04d}_response.txt"
-    path.write_text(response_text, encoding="utf-8")
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(response_text)
     return path
 
 
@@ -187,7 +192,7 @@ class SonnetProposerBackend:
 
     def _get_client(self) -> anthropic.Anthropic:
         if self._client is None:
-            self._client = anthropic.Anthropic()
+            self._client = anthropic.Anthropic(max_retries=0)
         return self._client
 
     def _build_prompt(self, context: BatchContext) -> ProposerPrompt:
@@ -198,6 +203,18 @@ class SonnetProposerBackend:
             dedup_rate_so_far=self.dedup_rate_so_far,
             critic_rejection_count_last_50=self.critic_rejection_count_last_50,
             top_factors=self.top_factors,
+        )
+
+    def reservation_cost_usd(self, context: BatchContext) -> float:
+        """Reserve the exact output limit and safe input bound for every send."""
+        prompt = self._build_prompt(context)
+        request = {
+            "model": self.model, "max_tokens": self.max_output_tokens,
+            "system": prompt.system + "\n\n" + prompt.factor_menu,
+            "messages": [{"role": "user", "content": prompt.user}],
+        }
+        return (self.max_retries + 1) * compute_cost_usd(
+            input_token_bound(request), self.max_output_tokens,
         )
 
     def generate(self, context: BatchContext) -> ProposerOutput:
@@ -239,7 +256,7 @@ class SonnetProposerBackend:
             except Exception as exc:
                 last_exc = exc
                 category = classify_api_exception(exc)
-                error_text = f"[{category}] {type(exc).__name__}: {exc}"
+                error_text = sanitize_log_text(f"[{category}] {type(exc).__name__}: {exc}")
 
                 if self.raw_payload_dir is not None:
                     _write_response_payload(
@@ -257,6 +274,8 @@ class SonnetProposerBackend:
                         telemetry={
                             "error": error_text,
                             "error_category": "model",
+                            "billing_status": "unknown",
+                            "retry_count": attempt,
                             "position": context.position,
                             "batch_id": context.batch_id,
                         },
@@ -276,6 +295,8 @@ class SonnetProposerBackend:
                         "error": error_text,
                         "error_category": "infrastructure",
                         "retries_exhausted": True,
+                        "billing_status": "unknown",
+                        "retry_count": attempt,
                         "position": context.position,
                         "batch_id": context.batch_id,
                     },
@@ -283,12 +304,13 @@ class SonnetProposerBackend:
 
             raw_text = response.content[0].text if response.content else ""
 
+            selected_metadata = {}
             if self.raw_payload_dir is not None:
-                _write_response_payload(
+                selected_path = _write_response_payload(
                     self.raw_payload_dir, context.batch_id,
-                    context.position, raw_text,
-                    retry=retry_index,
+                    context.position, raw_text, retry=retry_index,
                 )
+                selected_metadata = selected_response_metadata(selected_path)
 
             input_tokens = response.usage.input_tokens
             output_tokens = response.usage.output_tokens
@@ -299,6 +321,9 @@ class SonnetProposerBackend:
             )
 
             provenance = {
+                **selected_metadata,
+                "billing_status": "unknown" if attempt else "confirmed",
+                "retry_count": attempt,
                 "backend": "sonnet",
                 "model": self.model,
                 "position": context.position,
@@ -342,7 +367,7 @@ class SonnetProposerBackend:
             cost_estimate_usd=0.0,
             cost_actual_usd=0.0,
             backend_name="sonnet",
-            telemetry={"error": f"unexpected: {last_exc}"},
+            telemetry={"error": sanitize_log_text(f"unexpected: {last_exc}"), "billing_status": "unknown"},
         )
 
 

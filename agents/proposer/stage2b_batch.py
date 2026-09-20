@@ -23,6 +23,10 @@ Usage:
 
 from __future__ import annotations
 
+from agents.orchestrator.request_budget import settle_reservation
+from agents.proposer.response_artifacts import load_response_text, resolve_response_path
+from pipeline_utils.logging_utils import sanitize_log_text
+
 import argparse
 import json
 import math
@@ -312,16 +316,21 @@ def run_stage2b(
         # D4: dynamic input-token estimation from actual prompt
         prompt_text = prompt.all_text()
         est_input_tokens = _estimate_input_tokens(prompt_text)
-        est_cost = compute_cost_usd(est_input_tokens, EST_OUTPUT_TOKENS)
+        est_cost = (
+            backend.reservation_cost_usd(ctx)
+            if isinstance(backend, SonnetProposerBackend)
+            else compute_cost_usd(est_input_tokens, EST_OUTPUT_TOKENS)
+        )
 
         # Budget check (pre-call)
-        if not ledger.can_afford(
-            batch_id=batch_id,
-            estimated_cost_usd=est_cost,
-            now=now,
+        ledger_row_id = ledger.reserve(
+            batch_id=batch_id, api_call_kind="proposer",
+            backend_kind="d6_proposer", call_role="propose",
+            estimated_cost_usd=est_cost, now=now,
             batch_cap_usd=STAGE2B_BATCH_CAP_USD,
             monthly_cap_usd=STAGE2B_MONTHLY_CAP_USD,
-        ):
+        )
+        if ledger_row_id is None:
             print(f"[Stage 2b] TRUNCATED at call {k}: cannot afford "
                   f"${est_cost:.6f} (batch spent: "
                   f"${ledger.batch_spent_usd(batch_id):.6f})")
@@ -346,14 +355,7 @@ def run_stage2b(
             break
 
         # Pre-charge ledger
-        ledger_row_id = ledger.write_pending(
-            batch_id=batch_id,
-            api_call_kind="proposer",
-            backend_kind="d6_proposer",
-            call_role="propose",
-            estimated_cost_usd=est_cost,
-            now=now,
-        )
+
         print(f"[Stage 2b] pre-charge: ${est_cost:.6f} "
               f"(row {ledger_row_id})")
 
@@ -364,17 +366,18 @@ def run_stage2b(
             ledger.mark_crashed(
                 ledger_row_id,
                 now=datetime.now(timezone.utc),
-                notes=f"generate() raised: {exc}",
+                notes=sanitize_log_text(f"generate() raised: {exc}"),
             )
-            print(f"[Stage 2b] CRASH at call {k}: {exc}")
+            print(f"[Stage 2b] CRASH at call {k}: {sanitize_log_text(exc)}")
             raise
 
         # Finalize ledger with actual cost
         actual_cost = output.cost_actual_usd
-        ledger.finalize(
-            ledger_row_id,
-            actual_cost_usd=actual_cost,
-            now=datetime.now(timezone.utc),
+        settle_reservation(
+            ledger, ledger_row_id, actual_cost_usd=actual_cost,
+            billing_status=output.telemetry.get("billing_status", "confirmed"),
+            input_tokens=output.telemetry.get("input_tokens"),
+            output_tokens=output.telemetry.get("output_tokens"),
         )
         print(f"[Stage 2b] actual_cost: ${actual_cost:.6f} "
               f"(est: ${est_cost:.6f}, "
@@ -412,8 +415,14 @@ def run_stage2b(
                        / f"attempt_{k:04d}_prompt.txt")
         response_file = (payload_dir / f"batch_{batch_id}"
                          / f"attempt_{k:04d}_response.txt")
+        try:
+            response_file = resolve_response_path(
+                payload_dir / f"batch_{batch_id}", k, telemetry,
+            )
+        except FileNotFoundError:
+            pass
         if response_file.exists():
-            raw_text = response_file.read_text(encoding="utf-8")
+            raw_text = load_response_text(payload_dir / f"batch_{batch_id}", k, telemetry)
             cardinality = _classify_cardinality(raw_text)
 
         # Retry count: count retry files
@@ -442,6 +451,9 @@ def run_stage2b(
                 error_info["parse_error_prefix"] = parse_error[:200]
 
         call_summaries.append({
+            **{key: telemetry[key] for key in (
+                "selected_response_path", "selected_response_sha256", "billing_status",
+            ) if key in telemetry},
             "position": k,
             "theme": theme,
             "truncated_by_cap": False,

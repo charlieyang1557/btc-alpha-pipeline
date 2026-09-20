@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import io
-import logging
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -32,20 +32,15 @@ import requests
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# OUTPUT_PATH is deliberately NOT defined here — Task A3 wires the downsample + write.
-# This module produces a 5-min concatenated frame; A3 extends main() to downsample + save.
 
 BASE_URL = "https://data.binance.vision"
 METRICS_PREFIX = "data/futures/um/daily/metrics/BTCUSDT/"
@@ -179,7 +174,7 @@ def generate_day_keys(start: str, end: str | None = None) -> list[str]:
 
     Args:
         start: Start month in YYYY-MM format (e.g. "2020-09").
-        end: End month in YYYY-MM format. If None, uses current month.
+        end: End month in YYYY-MM format. If None, stops at the last completed UTC day.
 
     Returns:
         List of YYYY-MM-DD strings for every calendar day in the range.
@@ -198,6 +193,10 @@ def generate_day_keys(start: str, end: str | None = None) -> list[str]:
         pd.Timestamp(year=end_year, month=end_month, day=1)
         + pd.offsets.MonthEnd(1)
     )
+    if end is None:
+        # Today and future days are not failed historical partitions. Avoid
+        # requesting them; any genuinely requested unavailable day still fails.
+        end_date = min(end_date, pd.Timestamp(now.date()) - pd.Timedelta(days=1))
     dates = pd.date_range(start=start_date, end=end_date, freq="D")
     return [d.strftime("%Y-%m-%d") for d in dates]
 
@@ -307,11 +306,10 @@ def downsample_oi_to_1h(df5: pd.DataFrame) -> pd.DataFrame:
 
 
 def main() -> int:
-    """CLI entry point: download daily metrics ZIPs, parse to 5-min frame, log rows.
+    """Download complete daily partitions and safely publish validated hourly OI.
 
-    Task A3 extends this function to downsample to 1h and write the parquet.
-    This function assembles and returns the concatenated 5-min frame; the write
-    is deferred to avoid calling the not-yet-defined downsample_oi_to_1h.
+    Existing canonical data requires explicit --force, retained timestamp
+    coverage, a recoverable archive, and successful staging before replacement.
 
     Returns:
         Exit code: 0 on success, 1 on failure.
@@ -323,9 +321,20 @@ def main() -> int:
     parser.add_argument("--start", type=str, required=True, help="Start month (YYYY-MM)")
     parser.add_argument("--end", type=str, default=None, help="End month (YYYY-MM), default=now")
     parser.add_argument("--dry-run", action="store_true", help="List days but don't download")
+    parser.add_argument("--force", action="store_true", help="Explicit re-bootstrap; validated replacement must retain existing coverage and is archived")
     args = parser.parse_args()
 
+    if args.pair != "BTCUSDT" or getattr(args, "interval", "1h") != "1h" or getattr(args, "exchange", "binance") != "binance":
+        raise ValueError("This dataset supports only BTCUSDT, 1h, Binance global")
+
+    if OUTPUT_PATH.exists() and not args.force and not args.dry_run:
+        logger.error("Canonical OI already exists; use incremental/reconcile, or explicit --force re-bootstrap")
+        return 1
+
     day_keys = generate_day_keys(args.start, args.end)
+    if not day_keys:
+        logger.error("Requested range contains no daily partitions")
+        return 1
     logger.info(
         "Will download %d days: %s to %s", len(day_keys), day_keys[0], day_keys[-1]
     )
@@ -336,10 +345,17 @@ def main() -> int:
         return 0
 
     all_dfs: list[pd.DataFrame] = []
+    failed_days: list[str] = []
     for dk in day_keys:
         df = _download_day(args.pair, dk)
-        if df is not None:
+        if df is not None and not df.empty:
             all_dfs.append(df)
+        else:
+            failed_days.append(dk)
+
+    if failed_days:
+        logger.error("Refusing incomplete OI download; failed partitions: %s", failed_days)
+        return 1
 
     if not all_dfs:
         logger.error("No OI metrics data downloaded")
@@ -371,8 +387,34 @@ def main() -> int:
         df1h["open_time_utc"].iloc[-1],
     )
 
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    df1h.to_parquet(OUTPUT_PATH, index=False)
+    from ingestion.validators import validate_oi
+    from pipeline_utils.files import atomic_write_parquet
+
+    report = validate_oi(df1h)
+    if not report["ok"]:
+        logger.error("Refusing invalid OI replacement: %s", report["errors"])
+        return 1
+    if OUTPUT_PATH.exists():
+        previous = pd.read_parquet(OUTPUT_PATH)
+        lost = pd.Index(previous["open_time_utc"]).difference(df1h["open_time_utc"])
+        if len(lost):
+            logger.error("Refusing OI coverage regression: replacement loses %d existing timestamp(s)", len(lost))
+            return 1
+
+    def archive_previous() -> None:
+        if OUTPUT_PATH.exists():
+            archive_dir = OUTPUT_PATH.parent / "archive"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            archive = archive_dir / f"{OUTPUT_PATH.stem}_{timestamp}{OUTPUT_PATH.suffix}"
+            shutil.copy2(OUTPUT_PATH, archive)
+            logger.info("Archived previous OI canonical to %s", archive)
+
+    try:
+        atomic_write_parquet(df1h, OUTPUT_PATH, before_replace=archive_previous)
+    except OSError as exc:
+        logger.error("OI publication failed; prior canonical retained: %s", exc)
+        return 1
     logger.info("Written 1h OI parquet: %s", OUTPUT_PATH)
     return 0
 

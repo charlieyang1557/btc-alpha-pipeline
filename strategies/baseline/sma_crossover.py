@@ -51,6 +51,7 @@ class SMACrossover(BaseStrategy):
         return self.p.slow_period
 
     def __init__(self) -> None:
+        super().__init__()
         self.fast_sma = bt.indicators.SMA(self.data.close, period=self.p.fast_period)
         self.slow_sma = bt.indicators.SMA(self.data.close, period=self.p.slow_period)
         self.crossover = bt.indicators.CrossOver(self.fast_sma, self.slow_sma)
@@ -62,7 +63,10 @@ class SMACrossover(BaseStrategy):
             +1.0 = fast crossed above slow (golden cross) → buy
             -1.0 = fast crossed below slow (death cross) → sell
         """
+        if self._pending_order is not None:
+            return
+
         if self.crossover > 0 and not self.position:
-            self.buy()
+            self._pending_order = self.buy()
         elif self.crossover < 0 and self.position:
-            self.close()
+            self._pending_order = self.close()

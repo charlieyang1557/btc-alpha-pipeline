@@ -1128,14 +1128,20 @@ def gate_FMT_03(state: HarnessState) -> GateResult:
     issues: list[str] = []
     # §E3 grids: scan tier 1 + tier 2 grid table-row 'Expected 2d bucket' col.
     e3_body = _section_body(state.expectations_text, ("## §E3 ",))
+    bucket_column = None
     for line in e3_body.splitlines():
+        columns = [cell.strip().strip("`*") for cell in line.strip().strip("|").split("|")]
+        if "Expected 2d bucket" in columns:
+            bucket_column = columns.index("Expected 2d bucket")
+            continue
         if not _GRID_ROW_RE.match(line):
             continue
-        # Expected bucket is column 5 (1-indexed) in Tier 1; column 4 in Tier 2.
-        # Pull all bucket-token matches; reject any that's outside _VALID_BUCKETS.
-        for tok in _BUCKET_TOKEN_RE.findall(line):
-            if tok not in _VALID_BUCKETS:
-                issues.append(f"§E3 grid row contains non-rubric bucket '{tok}': {line[:80]}")
+        if bucket_column is None or bucket_column >= len(columns):
+            issues.append("§E3 grid row has no identifiable bucket column")
+            continue
+        value = columns[bucket_column]
+        if any(token not in _VALID_BUCKETS for token in value.split(" or ")):
+            issues.append(f"§E3 grid row contains non-rubric bucket '{value}'")
     # §E4 field 4 (SVR expectation.).
     blocks = get_e4_blocks(state)
     for pos in sorted(blocks):
@@ -1143,9 +1149,9 @@ def gate_FMT_03(state: HarnessState) -> GateResult:
         body = _extract_field_text(block_text, "SVR expectation.")
         if not body:
             continue
-        for tok in _BUCKET_TOKEN_RE.findall(body):
-            if tok not in _VALID_BUCKETS:
-                issues.append(f"§E4 pos={pos} 'SVR expectation.' has non-rubric bucket '{tok}'")
+        token = body.strip().split(".", 1)[0].strip().strip("`*")
+        if token not in _VALID_BUCKETS:
+            issues.append(f"§E4 pos={pos} 'SVR expectation.' has non-rubric bucket '{token}'")
     if issues:
         head = tuple(issues[:10])
         if len(issues) > 10:

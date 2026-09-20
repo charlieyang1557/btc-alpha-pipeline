@@ -10,9 +10,10 @@ look-ahead bias, data leakage, and backtest overfitting.
 
 ## Current Status
 
-The project has completed the foundational data, backtesting, mining, evaluation,
-forward-persistence, and diagnostic-attribution phases. Active work is methodology
-consolidation (Path 3) before the next substantive research cycle.
+BTC research remains frozen. Current work is audit repair plus equities data
+feasibility and an unlocked confirmatory-design draft. See the authoritative
+[current operating state](docs/CURRENT_STATE.md), including historical-result
+limits and remaining data/statistical gates.
 
 Completed:
 
@@ -40,10 +41,9 @@ Completed:
 
 In progress:
 
-- Path 3 methodology consolidation cycle: filtering ≥40 accumulated discipline
-  observations from the Phase 5 arc and prior cycles into the canonical
-  methodology corpus. Scoping and sub-spec drafting cycles SEALED;
-  execute cycle eligible-not-named.
+- Correctness and reproducibility repairs from the September repository audit.
+- Equities data feasibility; terminal-return evidence remains a prerequisite.
+- Equities confirmatory design remains a draft, with statistical choices still to lock.
 
 Parked (complete but not merged):
 
@@ -58,6 +58,23 @@ Not yet:
 - Capital allocation automation
 - Public performance claims
 - A polished demo UI
+
+## Reproducible checks
+
+Use Python 3.11 and `python -m pip install -r requirements-ci.txt`, then
+`python -m pip install --no-deps --no-build-isolation -e .` for the tested
+runtime. The lock includes the offline engine/agent/test dependencies;
+optional historical vectorbt spikes use the separate `research` extra.
+
+`python -m pytest -q` runs the suite. Tests requiring archived local market
+snapshots or recovered API payloads need those exact fixtures; CI does not
+fetch or regenerate them. Synthetic regression tests exercise the repaired
+contracts without paid calls or live trading. The CI workflow also builds a
+wheel and checks imports, bundled configuration, and CLI help outside the
+source checkout. Clean CI uses
+`python -m pytest -q -rs -p tools.ci_pytest_plugin --without-local-research-data`;
+the availability profile skips only explicitly declared missing private fixtures.
+Plain pytest remains strict, and available fixtures are still tested.
 
 ## Why This Exists
 
@@ -118,22 +135,20 @@ btc-alpha-pipeline/
 - **Phase 2.5** — factor bandit + semantic dedup (parked on side branch)
 - **Phase 4** — forward-persistence test (sealed; null result at 15bps)
 - **Phase 5** — diagnostic attribution cycle (sealed; cost-drag identified)
-- **Path 3** — methodology consolidation cycle (scoping + sub-spec sealed; execute eligible)
-- **Future** — cost-model investigation, paper trading, risk layer, live execution
+- **Path 3 and later methodology work** — historical decisions retained in the methodology corpus; see the current-state index for active scope.
+- **Future** — eligible research only after a new decision; paper trading, risk layer, live execution remain unimplemented.
 
 ## Getting Started
 
-Install the base package and development tools:
+For the complete tested engine/agent/development environment (Python 3.11):
 
 ```bash
-pip install -e ".[dev]"
+python -m pip install -r requirements-ci.txt
+python -m pip install --no-deps --no-build-isolation -e .
 ```
 
-Install Phase 1 and Phase 2 extras when working on backtesting or AI-mining code:
-
-```bash
-pip install -e ".[dev,phase1,phase2]"
-```
+For an unpinned development installation, the equivalent feature extras are
+`.[dev,phase1,phase2]`. Use the lock for reproducing verification results.
 
 Run the test suite:
 

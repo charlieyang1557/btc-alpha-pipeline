@@ -5,7 +5,7 @@
 
 - Project info: §What This Project Is / §Tech Stack / §Project Structure
 - Hard rules: §HARD CONSTRAINTS / §Execution Convention
-- Current state: §Phase Marker (current phase only)
+- Current state: [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) (supersedes older status descriptions; sealed constraints remain in force)
 - Extended references:
   - Sealed phase history: [docs/phase_marker_history.md](docs/phase_marker_history.md)
   - Phase-specific execution rules (Backtrader, Factor parquet, Phase 2 DSL/Agent/Budget, Raw payload, Library policy): [docs/rules/phase_execution_rules.md](docs/rules/phase_execution_rules.md)
@@ -17,9 +17,11 @@
 A single-person quantitative research system for BTC algorithmic trading strategies.
 Built in phases: data infrastructure → backtesting → AI-assisted strategy mining → paper trading → live.
 
-**Current status:** Phase 2A in progress — building AI-free infrastructure (factor
-library, DSL compiler, hypothesis hash, regime holdout integration) in preparation
-for AI-assisted strategy mining in Phase 2B.
+**Current status:** BTC research is frozen; active work is audit repair and equities
+data feasibility/design. See [current operating state](docs/CURRENT_STATE.md),
+[exposure ledger](docs/operations/DATASET_EXPOSURE.md), and
+[audit errata](docs/operations/AUDIT_ERRATA_2026-09-17.md). The historical markers
+below remain decision records, not an authorization to resume research.
 
 **Completed phases:**
 - Phase 0: Data infrastructure (validated BTC 1h data from 2020-01 onward)

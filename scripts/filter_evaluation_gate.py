@@ -212,6 +212,10 @@ class FilterResult:
     output_dir: Path
 
 
+from scripts.evaluation_artifacts import atomic_report, validate_run, validate_filtered_source
+
+
+@atomic_report(source_keys=("primary_dir",))
 def apply_trade_count_filter(
     *,
     primary_dir: Path,
@@ -248,19 +252,9 @@ def apply_trade_count_filter(
     output_dir = Path(output_dir)
 
     # Overwrite protection.
-    if output_dir.exists():
-        try:
-            non_empty = any(output_dir.iterdir())
-        except OSError:
-            non_empty = True
-        if non_empty:
-            if not force:
-                raise FileExistsError(
-                    f"Output dir {output_dir} exists and is non-empty. "
-                    f"Pass force=True or use a different output path."
-                )
-            shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    validate_run(primary_dir)
 
     # Load primary aggregate (needed for lineage inheritance + run_id).
     primary_agg_path = primary_dir / "holdout_summary.json"
@@ -299,6 +293,8 @@ def apply_trade_count_filter(
         primary_total=primary_total,
         primary_run_id=primary_run_id,
     )
+    if "regime_window" in primary_aggregate:
+        filtered_aggregate["regime_window"] = primary_aggregate["regime_window"]
     (output_dir / "holdout_summary.json").write_text(
         json.dumps(filtered_aggregate, indent=2, sort_keys=True),
         encoding="utf-8",

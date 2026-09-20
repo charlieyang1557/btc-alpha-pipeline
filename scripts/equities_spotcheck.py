@@ -1,36 +1,12 @@
-"""
-Gate-1 H2 retail delisting-return spot-check harness (Sharadar SEP).
+"""Collect Gate-1 H2 price diagnostics without inferring delisting returns.
 
-Executes docs/equities_pivot/GATE1_RETAIL_DELISTING_SPOTCHECK_PROTOCOL.md:
-fetch the protocol's pre-committed tickers from the Sharadar SEP table via
-the Nasdaq Data Link datatables API and check, per ticker, that
+SEP date/close/closeadj rows do not establish the terminal shareholder
+outcome. This collector therefore reports INCOMPLETE until an explicitly
+validated terminal-event and total-return evidence adapter is available.
+The historical price thresholds remain visible as diagnostics only.
 
-  1. the price series extends THROUGH the delisting (no silent stop at the
-     last exchange-traded price), and
-  2. the terminal value is correctly signed — bankruptcy ~ $0 (approx
-     -100% total return); cash merger ~ the cash takeout price.
-
-Overall H2 verdict per the protocol: PASS requires >=1 bankruptcy PASS
-AND >=1 cash-merger PASS. FAIL means the vendor's delisting handling is
-biased (drop it for go/no-go data).
-
-Operational thresholds (min_last_date / terminal_max / tolerance) are
-pre-committed in EXPECTATIONS below, recorded in the emitted report, and
-were fixed before any vendor data was viewed (anti-hindsight).
-
-Read-only with respect to the repo's research data: writes only a JSON +
-markdown report under data/equities_spotcheck/.
-
-Usage:
-    python -m scripts.equities_spotcheck --dry-run
-    python -m scripts.equities_spotcheck                    # key from env/.env
-    python -m scripts.equities_spotcheck --api-key KEY --include-optional
-
-The API key comes from --api-key, else the NASDAQ_DATA_LINK_API_KEY
-environment variable (loaded from the project .env via python-dotenv).
-A free Nasdaq Data Link account key suffices for the SHARADAR sample
-tier; without any Sharadar entitlement the API returns HTTP 403, which
-the report records as fetch_error (verdict INCOMPLETE).
+No new vendor fields or event dates are assumed. This script writes local
+JSON/Markdown reports only; it does not alter research datasets.
 """
 
 from __future__ import annotations
@@ -38,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -46,6 +23,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from dotenv import load_dotenv
+from pipeline_utils.logging_utils import configure_logging, sanitize_log_text
 
 # load_dotenv() must run before any env reads (project security rule).
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -53,16 +31,24 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 import requests  # noqa: E402  (import after load_dotenv per project convention)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-)
-logging.Formatter.converter = __import__("time").gmtime
+configure_logging(__name__)
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://data.nasdaq.com/api/v3/datatables/SHARADAR/SEP.json"
 DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "equities_spotcheck"
+
+
+# This is an evidence contract, not a claim that SEP supplies these fields.
+# A future adapter must bind event and return evidence to the same security,
+# cover corporate actions consistently, and preserve source identities.
+TERMINAL_EVIDENCE_CONTRACT = {
+    "version": "terminal_total_return_v1",
+    "security_identity": "stable security ID and mapping to the sampled vendor series",
+    "terminal_event": "sourced effective cancellation/distribution date and event type",
+    "shareholder_value": "final cash/security distributions or cancellation outcome",
+    "total_return": "corporate-action-consistent return chain including terminal distribution/loss",
+    "source_provenance": "vendor field definitions, retrieved evidence and immutable source hashes",
+}
 
 
 class PriceRow(NamedTuple):
@@ -75,7 +61,7 @@ class PriceRow(NamedTuple):
 
 @dataclass(frozen=True)
 class TickerExpectation:
-    """Pre-committed pass criteria for one protocol ticker.
+    """Historical pre-committed price diagnostics for one protocol ticker.
 
     Attributes:
         ticker: Vendor ticker symbol as named in the protocol.
@@ -170,82 +156,64 @@ def parse_datatable_response(payload: dict[str, Any]) -> list[PriceRow]:
 
 
 def evaluate_ticker(exp: TickerExpectation, rows: list[PriceRow]) -> dict[str, Any]:
-    """Apply the protocol's two per-ticker checks to a price series.
+    """Describe observed prices; price-only input cannot resolve H2.
 
-    Returns a result dict with `verdict` PASS/FAIL, the two check booleans,
-    and the terminal observations used, so the report is auditable.
+    Neither an absolute low price nor a pre-merger trade near the takeout
+    price proves that the investor's terminal distribution/return is present.
     """
     base: dict[str, Any] = {
-        "ticker": exp.ticker,
-        "kind": exp.kind,
-        "optional": exp.optional,
+        "ticker": exp.ticker, "kind": exp.kind, "optional": exp.optional,
+        "verdict": "INCOMPLETE", "extends_through_delisting": None,
+        "terminal_captured": None,
+        "evidence_contract_version": TERMINAL_EVIDENCE_CONTRACT["version"],
+        "required_terminal_evidence": dict(TERMINAL_EVIDENCE_CONTRACT),
         "expectation": {
             "min_last_date": exp.min_last_date.isoformat(),
-            "terminal_max": exp.terminal_max,
-            "cash_price": exp.cash_price,
+            "terminal_max": exp.terminal_max, "cash_price": exp.cash_price,
             "tolerance_pct": exp.tolerance_pct,
         },
     }
     if not rows:
-        return {
-            **base,
-            "status": "no_data",
-            "verdict": "FAIL",
-            "extends_through_delisting": False,
-            "terminal_captured": False,
-            "detail": "vendor returned no rows for this ticker (delisted name absent)",
-        }
-
-    last = rows[-1]
-    peak_closeadj = max(r.closeadj for r in rows)
-    extends_through = last.date >= exp.min_last_date
-
+        return {**base, "status": "no_data", "detail": "vendor returned no rows; terminal outcome unverified"}
+    if any(not math.isfinite(r.close) or not math.isfinite(r.closeadj)
+           or r.close < 0 or r.closeadj < 0 for r in rows):
+        return {**base, "status": "invalid_data", "detail": "nonfinite or negative price; terminal outcome unverified"}
+    last = max(rows, key=lambda row: row.date)
     if exp.kind == "bankruptcy":
-        assert exp.terminal_max is not None
-        terminal_captured = last.closeadj <= exp.terminal_max
-        detail = (
-            f"last bar {last.date} closeadj {last.closeadj:.4f} "
-            f"(peak {peak_closeadj:.2f}, terminal return "
-            f"{(last.closeadj / peak_closeadj - 1) * 100:.1f}% from peak)"
-        )
-    else:  # cash_merger — compare on the RAW close (closeadj can drift)
-        assert exp.cash_price is not None
-        terminal_captured = (
-            abs(last.close - exp.cash_price) / exp.cash_price * 100 <= exp.tolerance_pct
-        )
-        detail = f"last bar {last.date} close {last.close:.2f} vs cash {exp.cash_price:.2f}"
-
-    verdict = "PASS" if (extends_through and terminal_captured) else "FAIL"
+        price_matches = exp.terminal_max is not None and last.closeadj <= exp.terminal_max
+    elif exp.kind == "cash_merger":
+        price_matches = exp.cash_price is not None and abs(last.close - exp.cash_price) / exp.cash_price * 100 <= exp.tolerance_pct
+    else:
+        raise ValueError(f"unsupported event kind: {exp.kind}")
     return {
-        **base,
-        "status": "evaluated",
-        "verdict": verdict,
-        "extends_through_delisting": extends_through,
-        "terminal_captured": terminal_captured,
-        "last_date": last.date.isoformat(),
-        "last_close": last.close,
-        "last_closeadj": last.closeadj,
-        "peak_closeadj": peak_closeadj,
+        **base, "status": "insufficient_terminal_evidence",
+        "last_date": last.date.isoformat(), "last_close": last.close,
+        "last_closeadj": last.closeadj, "peak_closeadj": max(r.closeadj for r in rows),
         "n_rows": len(rows),
-        "detail": detail,
+        "price_series_reaches_proxy_date": last.date >= exp.min_last_date,
+        "price_proxy_matches": price_matches,
+        "detail": f"last traded bar {last.date}, close {last.close:.4f}; "
+                  "price proxy only, terminal event/distribution and total-return evidence unavailable",
     }
 
 
 def overall_verdict(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Protocol rule: H2 PASS iff >=1 bankruptcy PASS AND >=1 merger PASS.
 
-    A fetch error on a non-optional ticker makes the run INCOMPLETE
-    (cannot conclude either way); optional-ticker errors are ignored.
+    Missing terminal evidence or a fetch error on a required ticker makes
+    the run INCOMPLETE. Optional-ticker gaps do not block complete evidence.
     """
     required_errors = [
-        r for r in results if r["status"] == "fetch_error" and not r["optional"]
+        r for r in results if (r["status"] == "fetch_error" or r["verdict"] == "INCOMPLETE") and not r["optional"]
     ]
     if required_errors:
         return {
             "h2_verdict": "INCOMPLETE",
-            "reason": f"fetch errors on required tickers: "
+            "reason": f"missing/invalid terminal evidence or fetch errors on required tickers: "
             f"{[r['ticker'] for r in required_errors]}",
         }
+    if not results:
+        return {"h2_verdict": "INCOMPLETE", "reason": "no terminal evidence evaluated"}
     bankruptcy_pass = any(
         r["kind"] == "bankruptcy" and r["verdict"] == "PASS" for r in results
     )
@@ -308,7 +276,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines += [
         "",
         "Protocol: docs/equities_pivot/GATE1_RETAIL_DELISTING_SPOTCHECK_PROTOCOL.md",
-        "Scope: resolves H2 only, on this vendor. Retail path remains partial on",
+        "Scope: price diagnostics only; H2 remains INCOMPLETE without validated terminal-return evidence.",
+        "Retail path remains partial on",
         "H4/H7 and single-vendor on H8 per the Gate-1 findings; WRDS stays preferred.",
     ]
     return "\n".join(lines) + "\n"
@@ -359,14 +328,15 @@ def main() -> int:
             rows = fetch_sharadar_sep(exp.ticker, api_key)
             result = evaluate_ticker(exp, rows)
         except requests.RequestException as exc:
-            logger.warning("fetch failed for %s: %s", exp.ticker, exc)
+            detail = sanitize_log_text(exc).replace(api_key, "[REDACTED]")
+            logger.warning("fetch failed for %s: %s", exp.ticker, detail)
             result = {
                 "ticker": exp.ticker,
                 "kind": exp.kind,
                 "optional": exp.optional,
                 "status": "fetch_error",
                 "verdict": "ERROR",
-                "detail": str(exc),
+                "detail": detail,
             }
         logger.info("%s: %s", exp.ticker, result.get("detail", result["status"]))
         results.append(result)
@@ -375,6 +345,8 @@ def main() -> int:
         "run_at_utc": datetime.now(timezone.utc).isoformat(),
         "vendor": "sharadar_sep_via_nasdaq_data_link",
         "protocol": "docs/equities_pivot/GATE1_RETAIL_DELISTING_SPOTCHECK_PROTOCOL.md",
+        "terminal_evidence_contract": TERMINAL_EVIDENCE_CONTRACT,
+        "evidence_available": "SEP price series only",
         "results": results,
         "overall": overall_verdict(results),
     }

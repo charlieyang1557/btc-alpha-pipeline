@@ -116,7 +116,8 @@ def compute_cohort_weakness(
     if len(broader_arr_primary) == 0 or len(cohort_arr_primary) == 0:
         return {
             "mode": "§2.c cohort weakness",
-            "detected": False,
+            "detected": None,
+            "indeterminate_reason": "empty score distribution after non-finite exclusion",
             "error": "empty score distribution after non-finite exclusion",
         }
 

@@ -34,7 +34,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 import time
 from datetime import datetime, timezone
@@ -47,12 +46,9 @@ import pandas as pd
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging, redact_url
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -92,20 +88,11 @@ _OI_SCHEMA_COLUMNS = [
 # Security helpers (mirrors markprice_incremental_update.py)
 # ---------------------------------------------------------------------------
 
-_ALLOWED_EXCHANGES = frozenset(ccxt.exchanges)
+_ALLOWED_EXCHANGES = frozenset({"binance"})
 
 
-def _redact_url(url: str) -> str:
-    """Strip userinfo from a URL before logging."""
-    try:
-        from urllib.parse import urlparse, urlunparse
-        parsed = urlparse(url)
-        redacted = parsed._replace(netloc=parsed.hostname + (
-            f":{parsed.port}" if parsed.port else ""
-        ))
-        return urlunparse(redacted)
-    except Exception:
-        return "<proxy-url>"
+_redact_url = redact_url  # compatibility for existing callers
+
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +333,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be fetched")
     args = parser.parse_args()
 
+    if args.pair != "BTCUSDT" or getattr(args, "interval", "1h") != "1h" or getattr(args, "exchange", "binance") != "binance":
+        raise ValueError("This dataset supports only BTCUSDT, 1h, Binance global")
+
     if args.pair != "BTCUSDT":
         raise ValueError(
             f"Path D OI incremental update supports only --pair BTCUSDT, got {args.pair!r}"
@@ -369,8 +359,12 @@ def main() -> int:
         print(f"Would fetch OI {symbol} from {since_ts} to now (recent-window ~30d)")
         return 0
 
-    exchange = create_exchange(args.exchange, proxy=args.proxy)
-    rows = fetch_oi_history_paged(exchange, symbol, DEFAULT_TIMEFRAME, since_ms)
+    try:
+        exchange = create_exchange(args.exchange, proxy=args.proxy)
+        rows = fetch_oi_history_paged(exchange, symbol, DEFAULT_TIMEFRAME, since_ms)
+    except ccxt.BaseError as exc:
+        logger.error("Exchange request failed: %s", exc)
+        return 1
 
     if not rows:
         logger.info("No new OI rows available")

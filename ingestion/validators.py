@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,12 +28,9 @@ import yaml
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -758,8 +754,8 @@ def validate_markprice(df: pd.DataFrame) -> dict[str, Any]:
     Computation: structural/PK checks + mark-vs-index cross-check.
     Warmup period: none.
     Output schema: {"ok": bool, "errors": list[str], "warnings": list[str], "rows": int}.
-    Null policy: NaN in mark_close / index_close does NOT raise here (ingestion layer
-      drops NaN rows before calling this function).
+    Null policy: required prices and metadata must be non-null. Prices must be
+      numeric, finite and strictly positive; gaps remain warnings.
 
     Checks (errors -> ok=False):
     - required columns present
@@ -789,6 +785,26 @@ def validate_markprice(df: pd.DataFrame) -> dict[str, Any]:
         return {"ok": False, "errors": errors, "warnings": warnings, "rows": len(df)}
 
     pk = df["open_time_utc"]
+
+    valid_prices = True
+    for column in ("mark_close", "index_close"):
+        values = df[column]
+        if not pd.api.types.is_numeric_dtype(values.dtype) or pd.api.types.is_bool_dtype(values.dtype):
+            errors.append(f"{column} must have a numeric dtype")
+            valid_prices = False
+        elif not (np.isfinite(values) & (values > 0)).fillna(False).all():
+            errors.append(f"{column} must contain finite positive non-null prices")
+            valid_prices = False
+    valid_times = True
+    for column in ("open_time_utc", "ingested_at_utc"):
+        values = df[column]
+        if values.isna().any():
+            errors.append(f"{column} has null value(s)")
+        if not isinstance(values.dtype, pd.DatetimeTZDtype) or str(values.dt.tz) != "UTC":
+            errors.append(f"{column} must be timezone-aware UTC")
+            valid_times = False
+    if valid_times and (pk != pk.dt.floor("h")).any():
+        errors.append("open_time_utc must be hour-aligned")
 
     # UTC tz-aware
     if not hasattr(pk.dtype, "tz") or pk.dt.tz is None:
@@ -820,7 +836,7 @@ def validate_markprice(df: pd.DataFrame) -> dict[str, Any]:
     # Gap detection (warning only; flagged, never interpolated). Expected spacing is
     # exactly 1h (ONE_HOUR_MS ms). A gap is spacing >= 1.5x that. Sub-ms jitter is
     # handled at parse time so spacings here should be exact multiples of ONE_HOUR_MS.
-    if len(df) >= 2:
+    if valid_times and len(df) >= 2:
         s = df.sort_values("open_time_utc").reset_index(drop=True)
         diffs = s["open_time_utc"].diff().iloc[1:]
         expected = pd.Timedelta(hours=1)
@@ -835,7 +851,7 @@ def validate_markprice(df: pd.DataFrame) -> dict[str, Any]:
 
     # Mark-vs-index cross-check (warning only). A large wedge suggests a parse error
     # or mismatched series rather than a real perp premium.
-    if "mark_close" in df.columns and "index_close" in df.columns:
+    if valid_prices:
         index_safe = df["index_close"].replace(0, float("nan"))
         wedge = ((df["mark_close"] - df["index_close"]) / index_safe).abs()
         bad_count = int((wedge > MARK_INDEX_WEDGE_TOL).sum())

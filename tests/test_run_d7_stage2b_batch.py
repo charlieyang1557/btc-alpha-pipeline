@@ -299,6 +299,24 @@ def test_end_to_end_stub_fire_writes_all_records(tmp_config, monkeypatch):
     assert len(agg["critic_statuses_in_call_order"]) == 5
 
 
+def test_budget_refusal_records_budget_abort_before_send(tmp_config, monkeypatch):
+    config, _ = tmp_config
+
+    class UnaffordableBackend(StubD7bBackend):
+        def reservation_cost_usd(self, *args):
+            return 1.0
+
+    config.backend_factory = lambda **kwargs: UnaffordableBackend()
+    monkeypatch.setattr(stage2b, "run_critic", lambda *args: pytest.fail("request sent"))
+
+    aggregate = stage2b.run_stage2b(config)
+    persisted = json.loads(config.aggregate_record_path.read_text())
+    assert aggregate["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["abort_reason"] == "budget_cap_exceeded"
+    assert persisted["completed_call_count"] == 0
+    assert persisted["abort_at_call_index"] == 1
+
+
 # ---------------------------------------------------------------------------
 # 2. HG5 — commit ordering gates
 # ---------------------------------------------------------------------------

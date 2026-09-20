@@ -1072,6 +1072,21 @@ def _route_disposition(
     return "inconclusive"
 
 
+def _conservative_maximum_index(candidates, records) -> int:
+    """Among equal maxima use the largest primary heuristic p, then hash.
+
+    This deterministic tie policy never selects the strongest apparent signal
+    after seeing the tie. Sensitivity rows follow this same primary candidate.
+    The historical p-values/dispositions remain heuristic screens, not calibrated
+    significance claims. Equal p/hash ties resolve by trade count.
+    """
+    maximum = max(c.sharpe_ratio for c in candidates)
+    tied = [i for i, c in enumerate(candidates) if c.sharpe_ratio == maximum]
+    return min(tied, key=lambda i: (-records[i].p_value,
+                                   candidates[i].hypothesis_hash,
+                                   candidates[i].total_trades))
+
+
 def compute_simplified_dsr(
     candidates: list[CandidateInput],
     n_trials: int,
@@ -1263,7 +1278,7 @@ def compute_simplified_dsr(
             _build_degenerate_per_candidate_record(c, bonferroni_threshold)
             for c in candidates
         )
-        argmax_idx = sharpes.index(max(sharpes))
+        argmax_idx = _conservative_maximum_index(candidates, per_candidate_records)
         argmax_candidate = candidates[argmax_idx]
         # Patch #5 (Codex first-fire): emit the §5.4 4-row sensitivity
         # table even in var_zero. Per-row formula compute fires normally
@@ -1348,7 +1363,7 @@ def compute_simplified_dsr(
 
     # ----- §4.3 Step 5: population disposition via argmax -----
     sharpe_max = max(sharpes)
-    argmax_idx = sharpes.index(sharpe_max)  # first-occurrence tie-break
+    argmax_idx = _conservative_maximum_index(candidates, per_candidate_records)
     argmax_record = per_candidate_records[argmax_idx]
     population_disposition: DispositionLiteral = argmax_record.disposition
     population_argmax_hash = candidates[argmax_idx].hypothesis_hash

@@ -28,6 +28,7 @@ import inspect
 import json
 import textwrap
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Literal
 
 import pandas as pd
@@ -525,6 +526,50 @@ def compute_feature_version(registry: FactorRegistry) -> str:
     meta = registry.canonical_metadata()
     payload = json.dumps(meta, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_transformation_version(
+    registry: FactorRegistry, *, dependency_paths: list[Path] | None = None,
+) -> str:
+    """Hash complete factor/helper transformations without changing legacy IDs.
+
+    ``feature_version`` stays compatible with sealed manifests. New feature
+    provenance separately binds all factors package source (including primitives,
+    module-local helpers, alignment and the builder), custom compute modules, and
+    routing metadata. Comments/docstrings do not change this hash. The broad
+    dependency set intentionally prefers an unnecessary rebuild to stale values.
+    """
+    if dependency_paths is None:
+        package = Path(__file__).resolve().parent
+        paths = {path.name: path for path in package.glob("*.py")}
+        for name in registry.list_names():
+            fn = registry.get(name).compute
+            source = inspect.getsourcefile(fn)
+            if source is not None:
+                path = Path(source).resolve()
+                paths.setdefault(f"compute:{fn.__module__}", path)
+    else:
+        paths = {str(index): Path(path) for index, path in enumerate(dependency_paths)}
+    sources = {}
+    for name, path in sorted(paths.items()):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if (node.body and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)):
+                    node.body = node.body[1:]
+        canonical = ast.dump(tree, include_attributes=False)
+        sources[name] = hashlib.sha256(canonical.encode()).hexdigest()
+    payload = {
+        "schema": "factor_transform_v2",
+        "feature_version": compute_feature_version(registry),
+        "sources": sources,
+        "routing": {name: {"input_source": registry.get(name).input_source,
+                           "input_period_bars": registry.get(name).input_period_bars}
+                    for name in registry.list_names()},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------

@@ -38,12 +38,9 @@ import pandas as pd
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging, redact_url
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -72,27 +69,13 @@ _MARKPRICE_SCHEMA_COLUMNS = [
 ]
 
 
-def _redact_url(url: str) -> str:
-    """Strip userinfo (username:password) from a URL before logging.
+_redact_url = redact_url  # compatibility for existing callers
 
-    ``http://user:pass@host:port/path`` → ``http://host:port/path``
-    ``http://host:port/path`` (no credentials) → unchanged.
-    """
-    try:
-        from urllib.parse import urlparse, urlunparse
-        parsed = urlparse(url)
-        # Replace netloc with host-only (drop user:pass@)
-        redacted = parsed._replace(netloc=parsed.hostname + (
-            f":{parsed.port}" if parsed.port else ""
-        ))
-        return urlunparse(redacted)
-    except Exception:
-        return "<proxy-url>"
 
 
 # Allowlist of CCXT exchange identifiers accepted by create_exchange.
 # Guards against arbitrary code execution via unvalidated --exchange CLI input.
-_ALLOWED_EXCHANGES = frozenset(ccxt.exchanges)
+_ALLOWED_EXCHANGES = frozenset({"binance"})
 
 
 def create_exchange(exchange_id: str = "binance", proxy: str | None = None) -> ccxt.Exchange:
@@ -321,6 +304,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be fetched")
     args = parser.parse_args()
 
+    if args.pair != "BTCUSDT" or getattr(args, "interval", "1h") != "1h" or getattr(args, "exchange", "binance") != "binance":
+        raise ValueError("This dataset supports only BTCUSDT, 1h, Binance global")
+
     if args.pair != "BTCUSDT":
         raise ValueError(
             f"Path C markprice ingestion supports only --pair BTCUSDT, got {args.pair!r}"
@@ -336,7 +322,9 @@ def main() -> int:
     latest = existing["open_time_utc"].max()
     logger.info("Existing markprice: %d rows, latest = %s", len(existing), latest)
 
-    since_ms = int(latest.timestamp() * 1000) + ONE_HOUR_MS
+    # Refresh one finalized overlap bar so a prior interrupted/partial run can
+    # be corrected. Reconcile deliberately favors incoming same-source rows.
+    since_ms = int(latest.timestamp() * 1000)
     since_ts = pd.Timestamp(since_ms, unit="ms", tz="UTC")
     logger.info("Fetching new klines from %s", since_ts)
 
@@ -344,14 +332,24 @@ def main() -> int:
         print(f"Would fetch markprice {symbol} from {since_ts} to now")
         return 0
 
-    exchange = create_exchange(args.exchange, proxy=args.proxy)
-    mark_rows, index_rows = fetch_all_markprice(exchange, symbol, DEFAULT_TIMEFRAME, since_ms)
+    cutoff = pd.Timestamp(datetime.now(timezone.utc))
+    try:
+        exchange = create_exchange(args.exchange, proxy=args.proxy)
+        mark_rows, index_rows = fetch_all_markprice(exchange, symbol, DEFAULT_TIMEFRAME, since_ms)
+    except ccxt.BaseError as exc:
+        logger.error("Exchange request failed: %s", exc)
+        return 1
 
     if not mark_rows and not index_rows:
         logger.info("No new markprice klines available")
         return 0
 
     df = ohlcv_to_markprice_dataframe(mark_rows, index_rows)
+    if not df.empty:
+        closed = df["open_time_utc"] + pd.Timedelta(hours=1) <= cutoff
+        if not closed.all():
+            logger.info("Excluded %d unfinished markprice candle(s) at cutoff %s", int((~closed).sum()), cutoff)
+        df = df.loc[closed].reset_index(drop=True)
     if df.empty:
         logger.info("No rows remain after inner join of mark and index series")
         return 0

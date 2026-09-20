@@ -11,21 +11,14 @@ DESIGN INVARIANT: every primitive here is strictly backward-looking. A
 ``rolling(window)`` with no ``center=`` argument defaults to a trailing
 window whose right edge is the current bar — no future bar contributes.
 
-CONTRACT GAP: primitives in this module (``decay_linear``,
-``rolling_backward_percentile``) are UNREGISTERED, so their source is NOT
-included in ``compute_feature_version`` (which hashes only registered
-compute sources) AND is NOT scanned by the G1 ``_assert_no_future_ops``
-static guard (which runs only inside ``FactorRegistry.register()``).
-Consequence: editing ``decay_linear`` / ``rolling_backward_percentile``
-can silently change the VALUES of the registered factors that delegate to
-them — ``cdf_realized_vol_720``, ``decay_linear_close_48``,
-``decay_linear_close_168`` — WITHOUT bumping ``feature_version`` and
-WITHOUT triggering a G1 review.  The ONLY leakage backstop for these
-primitive-routed factors is the G2/G4a truncation-invariance sentinel in
-``tests/test_leakage_guards.py`` (which executes the full compute path
-including the primitive).  Trigger to close: if primitive-source hashing
-is added to ``FactorSpec`` / ``compute_feature_version``, remove this
-marker.
+COMPATIBILITY: the legacy ``feature_version`` continues to hash registered
+compute sources so sealed manifests keep their historical identity. New feature
+parquet provenance also stores ``compute_transformation_version``, which hashes
+this entire module and all other factor/helper modules. Helper edits therefore
+invalidate current caches. Legacy caches require an explicit rebuild before use;
+their metadata is never silently relabeled. G1 still scans registered wrappers
+only; G2/G4a truncation-invariance tests remain the helper causality backstop.
+
 """
 
 from __future__ import annotations

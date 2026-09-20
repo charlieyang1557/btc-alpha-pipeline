@@ -406,6 +406,10 @@ class MultiRegimeComparisonResult:
     output_dir: Path
 
 
+from scripts.evaluation_artifacts import atomic_report, validate_run, validate_filtered_source
+
+
+@atomic_report(multi_regime=True)
 def apply_multi_regime_comparison(
     *,
     regime_inputs: list[RegimeInput],
@@ -433,18 +437,6 @@ def apply_multi_regime_comparison(
         )
 
     output_dir = Path(output_dir)
-    if output_dir.exists():
-        try:
-            non_empty = any(output_dir.iterdir())
-        except OSError:
-            non_empty = True
-        if non_empty:
-            if not force:
-                raise FileExistsError(
-                    f"Output dir {output_dir} exists and is non-empty. "
-                    f"Pass force=True or use a different output path."
-                )
-            shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load all artifacts (unfiltered + filtered per regime).
@@ -515,6 +507,15 @@ def apply_multi_regime_comparison(
                 f"absent from {label} unfiltered. Sample: "
                 f"{sorted(filtered_extras)[:5]}."
             )
+
+    if len(set(regime_keys)) != len(regime_keys):
+        raise ValueError("Regime keys must be distinct")
+    if len({Path(ri.unfiltered_dir).resolve() for ri in regime_inputs}) != len(regime_inputs):
+        raise ValueError("A source run cannot be reused for distinct regimes")
+    for ri in regime_inputs:
+        validate_run(ri.unfiltered_dir, expected_regime=ri.regime_key)
+        validate_run(ri.filtered_dir, expected_regime=ri.regime_key)
+        validate_filtered_source(ri.unfiltered_dir, ri.filtered_dir)
 
     # Build per-candidate rows
     rows: list[dict[str, Any]] = []
@@ -695,6 +696,10 @@ def main() -> int:
     filtered_pairs = dict(
         _parse_key_dir_pair(t) for t in args.filtered_input
     )
+
+    if len(unfiltered_pairs) != len(args.regime_input) or len(filtered_pairs) != len(args.filtered_input):
+        print("ERROR: duplicate regime keys are not permitted", file=sys.stderr)
+        return 2
 
     if set(unfiltered_pairs) != set(filtered_pairs):
         print(

@@ -344,6 +344,9 @@ def _resolve_candidate_universe(
     all_candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Apply --universe / --candidate-hashes to the full candidate list."""
+    hashes = [candidate["hypothesis_hash"] for candidate in all_candidates]
+    if len(hashes) != len(set(hashes)):
+        raise ValueError("duplicate candidate hashes in source batch")
     if args.candidate_hashes:
         prefixes = [
             h.strip() for h in args.candidate_hashes.split(",") if h.strip()
@@ -365,6 +368,8 @@ def _resolve_candidate_universe(
                     f"{len(matches)} candidates (ambiguous): "
                     f"{[m['hypothesis_hash'] for m in matches]}"
                 )
+            if matches[0] in selected:
+                raise ValueError(f"duplicate candidate already selected: {matches[0]['hypothesis_hash']}")
             selected.append(matches[0])
         return selected
     if args.universe == "primary":
@@ -385,16 +390,8 @@ def _load_dsl_from_response(
     source_batch_id: str, position: int
 ) -> StrategyDSL:
     """Re-extract a candidate's DSL from raw_payloads/.../attempt_NNNN_response.txt."""
-    response_path = (
-        DEFAULT_RAW_PAYLOADS_DIR
-        / f"batch_{source_batch_id}"
-        / f"attempt_{position:04d}_response.txt"
-    )
-    if not response_path.exists():
-        raise FileNotFoundError(
-            f"raw_payloads response file not found at {response_path}"
-        )
-    raw_text = response_path.read_text(encoding="utf-8")
+    from agents.proposer.response_artifacts import load_response_text
+    raw_text = load_response_text(DEFAULT_RAW_PAYLOADS_DIR / f"batch_{source_batch_id}", position)
     payload = json.loads(_strip_markdown_fence(raw_text))
     return StrategyDSL.model_validate(payload)
 
@@ -545,6 +542,7 @@ def _evaluate_one_candidate(
     # B-C-narrow Phase 2 v2 per CB6: db_path threading for registry-query single-source SHA
     # (None → engine + producer both use DEFAULT_DB_PATH; tests pass tmp_path for isolation).
     db_path: Path | None = None,
+    manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single candidate through the regime holdout AND-gate.
 
@@ -603,6 +601,7 @@ def _evaluate_one_candidate(
             source_batch_id=source_batch_id if lcb_active else None,
             parent_run_id_override=parent_run_id_override if lcb_active else None,
             artifact_dir=candidate_artifact_dir,
+            **({"manifest_dir": manifest_dir} if manifest_dir is not None else {}),
         )
         # CR-SE-M1 SEAL-eve v9: B-C-narrow merge logic INSIDE try/except — failures
         # in moments compute or registry query → caught as candidate-level
@@ -1006,6 +1005,8 @@ def _build_argparser() -> argparse.ArgumentParser:
             "(operator must consciously choose intent-validation vs destructive cleanup)."
         ),
     )
+    parser.add_argument("--manifest-dir", type=Path, default=None,
+                        help="Isolated compiler manifest directory (default: production manifests).")
     return parser
 
 
@@ -1051,15 +1052,10 @@ def _validate_b_c_narrow_recovery_identity_or_raise(
     - execution_config_path canonicalizes to BCNARROW_EXECUTION_CONFIG_PATH
     - source_batch_id == BCNARROW_SOURCE_BATCH_ID
 
-    Order in recovery PRE-flight chain (per CB1 lock + CR-SE-H1 v9 reorder):
-    1. W0 — This guard (read-only)
-    2. W1a — _finalize_batch_registry_preflight_or_raise (read-only) when
-       NOT --force-rerun-existing
-    3. (existing) _check_overwrite_protection
-    4. W1b — _finalize_batch_registry_preflight_or_raise (DESTRUCTIVE) when
-       --force-rerun-existing
-    5. (existing) dry-run exit if args.dry_run
-    6. W3 — _archive_canonical_pre_flight (destructive — first FS mutation)
+    Recovery ordering: read-only identity and existing-row guards, output-path
+    guard, then dry-run exit. Explicit recovery archives the canonical input.
+    New rows are built in a private registry; any requested row replacement
+    occurs transactionally only when the completed report is published.
 
     Raises:
         ValueError: with multi-line explicit message listing every wrong field
@@ -1451,14 +1447,8 @@ def main() -> int:
 
     head_sha = enforce_corrected_engine_lineage()
 
-    # B-C-narrow Phase 2 (v2 PFR R1 ADOPT + v9 CR-SE-H1 REORDER) — read-only
-    # PRE-flight chain gated by --enable-b-c-narrow-recovery. Per CB1 lock +
-    # CR-SE-H1: identity guard (W0) + idempotency READ-ONLY check (W1a) fire
-    # BEFORE existing _check_overwrite_protection (which is read-only refusal
-    # on non-empty run_dir without --force). W1b destructive DELETE moves
-    # AFTER _check_overwrite_protection per CR-SE-H1 to eliminate state-
-    # inconsistency window (DB cleaned + FS dirty if --force-rerun-existing
-    # without --force on non-empty run_dir).
+    # Read-only recovery identity/existing-row guards precede all mutation.
+    # Forced replacement is deferred to publication of the completed report.
     bcnarrow_proposed_run_id: str | None = None
     if args.enable_b_c_narrow_recovery:
         # W0 — CB2: identity guard validates 4 cohort identity fields
@@ -1475,26 +1465,14 @@ def main() -> int:
             execution_config_path=args.execution_config,
             source_batch_id=args.source_batch_id,
         )
-        # W1a (CR-SE-H1 v9; AR-SE-R2-L2 v10 style fix): READ-ONLY idempotency check ONLY.
-        # Always pass force_rerun_existing=False here regardless of operator's actual
-        # flag value — the destructive DELETE is deferred to W1b which runs AFTER
-        # _check_overwrite_protection. W1a's role: refuse fast if parent_run_id pre-
-        # exists AND operator did NOT pass --force-rerun-existing. If operator DID
-        # pass --force-rerun-existing, skip W1a refusal check (operator has explicitly
-        # authorized DELETE; W1b will handle it). If operator did NOT pass --force-
-        # rerun-existing AND parent exists, W1a raises RuntimeError below and we never
-        # reach _check_overwrite_protection.
-        # AR-SE-R2-L2 v10 SEAL-eve R2 ADOPT: replaced ternary-expression-as-statement
-        # form with explicit if/else for readability — prior `func(...) if cond else None`
-        # pattern was readability-fragile.
+        # Refuse an existing cohort unless replacement was explicitly requested.
         if not args.force_rerun_existing:
             _finalize_batch_registry_preflight_or_raise(
                 parent_run_id=bcnarrow_proposed_run_id,
                 force_rerun_existing=False,  # W1a is read-only-detection only
                 db_path=None,
             )
-        # else: operator authorized DELETE via --force-rerun-existing; skip W1a
-        # refusal check; W1b below will handle the DELETE.
+        # With force, publication replaces this cohort in one registry transaction.
 
     all_candidates = _load_corrected_candidates(args.source_batch_id)
     selected = _resolve_candidate_universe(args, all_candidates)
@@ -1530,23 +1508,18 @@ def main() -> int:
     print(f"[Phase 2C eval gate] dry_run: {args.dry_run}")
     print(f"[Phase 2C eval gate] force: {args.force}")
 
+    from scripts.evaluation_artifacts import validate_output_paths
+    if Path(run_id).name != run_id or run_id in {".", ".."}:
+        raise ValueError("run_id must be a single directory name")
+    validate_output_paths(run_dir, (DEFAULT_RAW_PAYLOADS_DIR, DEFAULT_CORRECTED_BATCH_ROOT,
+                                    DEFAULT_PARQUET_PATH.parent))
+
     rc = _check_overwrite_protection(run_dir, args.force)
     if rc is not None:
         return rc
 
-    # W1b (CR-SE-H1 v9): destructive DELETE — runs ONLY when --force-rerun-existing
-    # is set AND we've passed the read-only refusal gates (identity guard W0 + W1a
-    # idempotency-detect + _check_overwrite_protection). If any prior gate would
-    # have refused the request, W1b never executes — no DB mutation occurs.
-    # Eliminates Codex SEAL-eve BLOCKING-2 state-inconsistency window where
-    # --force-rerun-existing without --force on non-empty run_dir would DELETE
-    # registry rows then abort at overwrite gate.
-    if args.enable_b_c_narrow_recovery and args.force_rerun_existing:
-        _finalize_batch_registry_preflight_or_raise(
-            parent_run_id=bcnarrow_proposed_run_id,
-            force_rerun_existing=True,  # actual DELETE branch
-            db_path=None,
-        )
+    # Forced registry replacement is deferred until the completed artifact
+    # directory is published. Failed candidates/reports cannot delete prior rows.
 
     if args.dry_run:
         print("\n[Phase 2C eval gate] --dry-run: stopping before backtests.")
@@ -1561,13 +1534,12 @@ def main() -> int:
             print(f"  ... and {len(selected) - 10} more")
         return 0
 
-    run_dir.mkdir(parents=True, exist_ok=True)
     run_started_utc = _utc_now_iso()
 
     # B-C-narrow Phase 2 (v2 per CB1 PFR R1 ADOPT) — DESTRUCTIVE archive.
     # Runs AFTER dry-run exit (W2 preserved); operator confirmed by reaching here.
     # Per CB1: archive is LAST step of PRE-flight chain so that any earlier
-    # read-only refusal (identity guard W0, idempotency check W1a/W1b, dry-run W2)
+    # read-only refusal (identity guard, existing-row check, dry-run exit)
     # leaves the canonical artifact in place.
     if args.enable_b_c_narrow_recovery:
         # CR-SE-R3-M1 SEAL-eve R3 ADOPT v11: USE BCNARROW_CANONICAL_BASENAME constant
@@ -1582,181 +1554,201 @@ def main() -> int:
             archive_basename=BCNARROW_ARCHIVE_BASENAME,  # M5 PFR R1: named constant
         )
 
-    # PHASE4 R2: capture forward_window_metadata + build env_config override
-    # at fire-time when regime is forward_2026. Done ONCE before iterating
-    # candidates so the same captured T_end applies to all candidates in
-    # this run. Per PHASE4_PLAN §1.2 + Task 2 SEAL invariant + advisor R2
-    # adjudication 2026-05-09 (runner-side override; no engine code change).
-    forward_window_metadata: dict[str, Any] | None = None
-    env_config_override: dict[str, Any] | None = None
-    if args.regime_key == PHASE4_FORWARD_2026_REGIME_KEY:
-        forward_window_metadata = _capture_phase4_forward_window_metadata()
-        env_config_override = _build_phase4_env_config_override(
-            forward_window_metadata
-        )
-        logger.info(
-            "[Phase 4] forward_window_metadata captured: "
-            "start=%s end=%s bar_count=%d parquet_sha256=%s...",
-            forward_window_metadata["forward_window_start_utc"],
-            forward_window_metadata["forward_window_end_utc"],
-            forward_window_metadata["forward_bar_count"],
-            forward_window_metadata["parquet_data_sha256"][:12],
-        )
-        logger.info(
-            "[Phase 4] env_config override: "
-            "evaluation_regimes.forward_2026.end injected as %r",
-            forward_window_metadata["forward_end_date_iso"],
+    from scripts.evaluation_artifacts import (staged_output_dir, validate_run, write_candidate_manifest,
+                                              publish_staged_registry)
+    from backtest.engine import _load_regime_block_config
+    final_run_dir = run_dir
+    def publish_registry(published_dir):
+        publish_staged_registry(
+            published_dir / "_registry.sqlite", DEFAULT_DB_PATH,
+            replace_parent=(run_id if args.enable_b_c_narrow_recovery and args.force_rerun_existing else None),
         )
 
-    summaries: list[dict[str, Any]] = []
-    for i, candidate in enumerate(selected, start=1):
-        logger.info(
-            "[%d/%d] evaluating %s ...",
-            i, len(selected), candidate["hypothesis_hash"][:8],
-        )
-        s = _evaluate_one_candidate(
-            candidate=candidate,
+    with staged_output_dir(final_run_dir, force=args.force, on_publish=publish_registry, sources=(
+        DEFAULT_RAW_PAYLOADS_DIR, DEFAULT_CORRECTED_BATCH_ROOT, DEFAULT_PARQUET_PATH.parent,
+    )) as run_dir:
+        # PHASE4 R2: capture forward_window_metadata + build env_config override
+        # at fire-time when regime is forward_2026. Done ONCE before iterating
+        # candidates so the same captured T_end applies to all candidates in
+        # this run. Per PHASE4_PLAN §1.2 + Task 2 SEAL invariant + advisor R2
+        # adjudication 2026-05-09 (runner-side override; no engine code change).
+        forward_window_metadata: dict[str, Any] | None = None
+        env_config_override: dict[str, Any] | None = None
+        if args.regime_key == PHASE4_FORWARD_2026_REGIME_KEY:
+            forward_window_metadata = _capture_phase4_forward_window_metadata()
+            env_config_override = _build_phase4_env_config_override(
+                forward_window_metadata
+            )
+            logger.info(
+                "[Phase 4] forward_window_metadata captured: "
+                "start=%s end=%s bar_count=%d parquet_sha256=%s...",
+                forward_window_metadata["forward_window_start_utc"],
+                forward_window_metadata["forward_window_end_utc"],
+                forward_window_metadata["forward_bar_count"],
+                forward_window_metadata["parquet_data_sha256"][:12],
+            )
+            logger.info(
+                "[Phase 4] env_config override: "
+                "evaluation_regimes.forward_2026.end injected as %r",
+                forward_window_metadata["forward_end_date_iso"],
+            )
+
+        summaries: list[dict[str, Any]] = []
+        for i, candidate in enumerate(selected, start=1):
+            logger.info(
+                "[%d/%d] evaluating %s ...",
+                i, len(selected), candidate["hypothesis_hash"][:8],
+            )
+            s = _evaluate_one_candidate(
+                candidate=candidate,
+                head_sha=head_sha,
+                source_batch_id=args.source_batch_id,
+                run_id=run_id,
+                output_dir=run_dir,
+                regime_key=args.regime_key,
+                execution_config_path=args.execution_config,
+                env_config_override=env_config_override,
+                # B-C-narrow Phase 2 LC-b kwargs (None on legacy callers preserves backward-compat):
+                artifact_dir_root=(run_dir if args.enable_b_c_narrow_recovery else None),
+                parent_run_id_override=(run_id if args.enable_b_c_narrow_recovery else None),
+                # CB6 v2 PFR R1: db_path threading for registry-query single-source SHA.
+                # None → producer + engine both use DEFAULT_DB_PATH (co-located).
+                db_path=run_dir / "_registry.sqlite",
+                manifest_dir=args.manifest_dir,
+            )
+            summaries.append(s)
+
+        run_finished_utc = _utc_now_iso()
+
+        # Per-row CSV
+        _write_aggregate_csv(summaries, run_dir / "holdout_results.csv")
+
+        # Aggregate summary JSON
+        aggregate = _aggregate_summary_dict(
+            summaries=summaries,
             head_sha=head_sha,
             source_batch_id=args.source_batch_id,
             run_id=run_id,
-            output_dir=run_dir,
+            universe=args.universe,
+            explicit_hashes=explicit_hashes,
+            run_started_utc=run_started_utc,
+            run_finished_utc=run_finished_utc,
             regime_key=args.regime_key,
-            execution_config_path=args.execution_config,
-            env_config_override=env_config_override,
-            # B-C-narrow Phase 2 LC-b kwargs (None on legacy callers preserves backward-compat):
-            artifact_dir_root=(run_dir if args.enable_b_c_narrow_recovery else None),
-            parent_run_id_override=(run_id if args.enable_b_c_narrow_recovery else None),
-            # CB6 v2 PFR R1: db_path threading for registry-query single-source SHA.
-            # None → producer + engine both use DEFAULT_DB_PATH (co-located).
-            db_path=None,
         )
-        summaries.append(s)
 
-    run_finished_utc = _utc_now_iso()
-
-    # Per-row CSV
-    _write_aggregate_csv(summaries, run_dir / "holdout_results.csv")
-
-    # Aggregate summary JSON
-    aggregate = _aggregate_summary_dict(
-        summaries=summaries,
-        head_sha=head_sha,
-        source_batch_id=args.source_batch_id,
-        run_id=run_id,
-        universe=args.universe,
-        explicit_hashes=explicit_hashes,
-        run_started_utc=run_started_utc,
-        run_finished_utc=run_finished_utc,
-        regime_key=args.regime_key,
-    )
-
-    # PHASE4 self-auditing artifact metadata: log the execution config path
-    # + sha256 so artifacts are self-auditing (anyone reading the summary
-    # can verify which cost config produced this run without inferring
-    # from run-id naming). Per Q2 refinement at Phase 4 implementation
-    # arc Task 3 (sealed PHASE4_PLAN.md §1.4 cost configurations).
-    #
-    # Item 2 polish (T10 Bundle a, Charlie register #N+16): load
-    # the execution config ONCE here and reuse `_exec_cfg` at the
-    # POST-fire B-C-narrow finalize block below (was a second
-    # `load_execution_config(args.execution_config)` call → duplicate
-    # file read + YAML parse on the same config). The byte payload
-    # is also reused for sha256 hashing in both metadata sites.
-    import hashlib
-    _exec_cfg_path = (
-        args.execution_config
-        if args.execution_config is not None
-        else PROJECT_ROOT / "config" / "execution.yaml"
-    )
-    _exec_cfg_path_resolved = _exec_cfg_path.resolve()
-    _exec_cfg_bytes = _exec_cfg_path_resolved.read_bytes()
-    # Pass the resolved path (handles `args.execution_config is None`
-    # default → config/execution.yaml) so this call is correct for both
-    # the legacy path and the B-C-narrow recovery path. Original site
-    # at the POST-fire block passed args.execution_config directly, which
-    # was safe only because CB2 identity guard ensured it was non-None
-    # in the recovery branch.
-    _exec_cfg = load_execution_config(_exec_cfg_path_resolved)
-    try:
-        _exec_cfg_path_relative = str(
-            _exec_cfg_path_resolved.relative_to(PROJECT_ROOT)
+        # PHASE4 self-auditing artifact metadata: log the execution config path
+        # + sha256 so artifacts are self-auditing (anyone reading the summary
+        # can verify which cost config produced this run without inferring
+        # from run-id naming). Per Q2 refinement at Phase 4 implementation
+        # arc Task 3 (sealed PHASE4_PLAN.md §1.4 cost configurations).
+        #
+        # Item 2 polish (T10 Bundle a, Charlie register #N+16): load
+        # the execution config ONCE here and reuse `_exec_cfg` at the
+        # POST-fire B-C-narrow finalize block below (was a second
+        # `load_execution_config(args.execution_config)` call → duplicate
+        # file read + YAML parse on the same config). The byte payload
+        # is also reused for sha256 hashing in both metadata sites.
+        import hashlib
+        _exec_cfg_path = (
+            args.execution_config
+            if args.execution_config is not None
+            else PROJECT_ROOT / "config" / "execution.yaml"
         )
-    except ValueError:
-        # Path outside project root — keep absolute for traceability.
-        _exec_cfg_path_relative = str(_exec_cfg_path_resolved)
-    aggregate["execution_config_path"] = _exec_cfg_path_relative
-    aggregate["execution_config_sha256"] = hashlib.sha256(
-        _exec_cfg_bytes
-    ).hexdigest()
-
-    # PHASE4 forward_window_metadata block (per Q4 refinement at Task 3
-    # planning + advisor R2 implementation 2026-05-09). Embed the
-    # fire-time captured T_end + parquet sha256 + bar count so the
-    # artifact is self-auditing without inferring from run-id naming.
-    # Only emitted for forward_2026 regime; absent for all other regimes
-    # (preserves backward compat for PHASE2C_6/7.1/8.1/15 artifacts).
-    # Cross-artifact consistency tests at Task 4 Step 7 verify same
-    # window/bars/parquet hash across the 4 cost-run artifacts.
-    if forward_window_metadata is not None:
-        # Strip the date-only convenience field; that's a runner-internal
-        # helper for env_config injection, not artifact metadata.
-        artifact_fwm = {
-            k: v for k, v in forward_window_metadata.items()
-            if k != "forward_end_date_iso"
-        }
-        aggregate["forward_window_metadata"] = artifact_fwm
-
-    # B-C-narrow Phase 2 POST-fire (v2 PFR R1 per CB3 + CB4):
-    # Write parent batch_summary row. Children (one per evaluated candidate)
-    # already written by engine inside run_regime_holdout's _write_to_registry
-    # call (Phase 0 sequencing per spec §3.1.2). This block writes ONLY the parent.
-    if args.enable_b_c_narrow_recovery:
-        if forward_window_metadata is None:
-            # Should be unreachable post-CB2 identity guard (regime_key locked to
-            # forward_2026 → forward_window_metadata always captured). Defensive
-            # raise per HARD CONSTRAINT — never silently fall through.
-            raise RuntimeError(
-                "B-C-narrow finalize POST-fire: forward_window_metadata missing "
-                "despite passing identity guard. Possible regression in "
-                "forward_window_metadata capture at scripts:954-973."
+        _exec_cfg_path_resolved = _exec_cfg_path.resolve()
+        _exec_cfg_bytes = _exec_cfg_path_resolved.read_bytes()
+        # Pass the resolved path (handles `args.execution_config is None`
+        # default → config/execution.yaml) so this call is correct for both
+        # the legacy path and the B-C-narrow recovery path. Original site
+        # at the POST-fire block passed args.execution_config directly, which
+        # was safe only because CB2 identity guard ensured it was non-None
+        # in the recovery branch.
+        _exec_cfg = load_execution_config(_exec_cfg_path_resolved)
+        try:
+            _exec_cfg_path_relative = str(
+                _exec_cfg_path_resolved.relative_to(PROJECT_ROOT)
             )
-        # CB3 PFR R1 ADOPT: derive fee_model from cost_model.fee_model_label
-        # (matches children's fee_model via engine.py:1278). NO hardcoded "phase4_15bps_v1".
-        # Item 2 polish (T10 Bundle a): reuse `_exec_cfg` loaded once above at
-        # the metadata block — was a second load_execution_config call.
-        _cost_model = ConstantSlippage.from_config(_exec_cfg)
-        cohort_metadata = {
-            "execution_config_path": _exec_cfg_path_relative,
-            "execution_config_sha256": hashlib.sha256(_exec_cfg_bytes).hexdigest(),
-            "parquet_data_sha256": forward_window_metadata["parquet_data_sha256"],
-            "regime_key": args.regime_key,
-            # cost_anchor_id locked to phase4_forward_15bps_v1 per spec §2 Q5
-            # (B-C-narrow uses phase4_forward_15bps_v1 anchor; Tier 5/6 promotion
-            # uses spot_realistic_15bps_v1 anchor at SEPARATE successor cycle).
-            "cost_anchor_id": "phase4_forward_15bps_v1",
-            "current_git_sha": head_sha,
-            "effective_start": forward_window_metadata["forward_window_start_utc"],
-            # CB3 PFR R1 ADOPT: initial_capital = engine cash default (engine.py:2324 = 10_000.0).
-            # Producer's _evaluate_one_candidate does NOT pass cash override; engine uses default
-            # → children rows have initial_capital = 10_000.0. Parent MUST match for consistency.
-            "initial_capital": 10_000.0,
-            # CB3 PFR R1 ADOPT: derive from cost_model.fee_model_label (slippage.py:94-100).
-            # For execution_phase4_15bps.yaml → total_bps = 15 → "effective_15bps_per_side".
-            # NO hardcoded literal.
-            "fee_model": _cost_model.fee_model_label,
-        }
-        _finalize_batch_registry(
-            parent_run_id=run_id,
-            cohort_metadata=cohort_metadata,
-            db_path=None,  # DEFAULT_DB_PATH; co-located with engine-written children
-        )
-        logger.info(
-            "[B-C-narrow] _finalize_batch_registry: parent batch_summary row written at "
-            "run_id=%s (engine_commit=%s, fee_model=%s, cohort_metadata fields=%d)",
-            run_id, CORRECTED_WF_ENGINE_COMMIT, _cost_model.fee_model_label, len(cohort_metadata),
-        )
+        except ValueError:
+            # Path outside project root — keep absolute for traceability.
+            _exec_cfg_path_relative = str(_exec_cfg_path_resolved)
+        aggregate["execution_config_path"] = _exec_cfg_path_relative
+        aggregate["execution_config_sha256"] = hashlib.sha256(
+            _exec_cfg_bytes
+        ).hexdigest()
 
-    _write_aggregate_summary(aggregate, run_dir / "holdout_summary.json")
+        # PHASE4 forward_window_metadata block (per Q4 refinement at Task 3
+        # planning + advisor R2 implementation 2026-05-09). Embed the
+        # fire-time captured T_end + parquet sha256 + bar count so the
+        # artifact is self-auditing without inferring from run-id naming.
+        # Only emitted for forward_2026 regime; absent for all other regimes
+        # (preserves backward compat for PHASE2C_6/7.1/8.1/15 artifacts).
+        # Cross-artifact consistency tests at Task 4 Step 7 verify same
+        # window/bars/parquet hash across the 4 cost-run artifacts.
+        if forward_window_metadata is not None:
+            # Strip the date-only convenience field; that's a runner-internal
+            # helper for env_config injection, not artifact metadata.
+            artifact_fwm = {
+                k: v for k, v in forward_window_metadata.items()
+                if k != "forward_end_date_iso"
+            }
+            aggregate["forward_window_metadata"] = artifact_fwm
+
+        # B-C-narrow Phase 2 POST-fire (v2 PFR R1 per CB3 + CB4):
+        # Write parent batch_summary row. Children (one per evaluated candidate)
+        # already written by engine inside run_regime_holdout's _write_to_registry
+        # call (Phase 0 sequencing per spec §3.1.2). This block writes ONLY the parent.
+        if args.enable_b_c_narrow_recovery:
+            if forward_window_metadata is None:
+                # Should be unreachable post-CB2 identity guard (regime_key locked to
+                # forward_2026 → forward_window_metadata always captured). Defensive
+                # raise per HARD CONSTRAINT — never silently fall through.
+                raise RuntimeError(
+                    "B-C-narrow finalize POST-fire: forward_window_metadata missing "
+                    "despite passing identity guard. Possible regression in "
+                    "forward_window_metadata capture at scripts:954-973."
+                )
+            # CB3 PFR R1 ADOPT: derive fee_model from cost_model.fee_model_label
+            # (matches children's fee_model via engine.py:1278). NO hardcoded "phase4_15bps_v1".
+            # Item 2 polish (T10 Bundle a): reuse `_exec_cfg` loaded once above at
+            # the metadata block — was a second load_execution_config call.
+            _cost_model = ConstantSlippage.from_config(_exec_cfg)
+            cohort_metadata = {
+                "execution_config_path": _exec_cfg_path_relative,
+                "execution_config_sha256": hashlib.sha256(_exec_cfg_bytes).hexdigest(),
+                "parquet_data_sha256": forward_window_metadata["parquet_data_sha256"],
+                "regime_key": args.regime_key,
+                # cost_anchor_id locked to phase4_forward_15bps_v1 per spec §2 Q5
+                # (B-C-narrow uses phase4_forward_15bps_v1 anchor; Tier 5/6 promotion
+                # uses spot_realistic_15bps_v1 anchor at SEPARATE successor cycle).
+                "cost_anchor_id": "phase4_forward_15bps_v1",
+                "current_git_sha": head_sha,
+                "effective_start": forward_window_metadata["forward_window_start_utc"],
+                # CB3 PFR R1 ADOPT: initial_capital = engine cash default (engine.py:2324 = 10_000.0).
+                # Producer's _evaluate_one_candidate does NOT pass cash override; engine uses default
+                # → children rows have initial_capital = 10_000.0. Parent MUST match for consistency.
+                "initial_capital": 10_000.0,
+                # CB3 PFR R1 ADOPT: derive from cost_model.fee_model_label (slippage.py:94-100).
+                # For execution_phase4_15bps.yaml → total_bps = 15 → "effective_15bps_per_side".
+                # NO hardcoded literal.
+                "fee_model": _cost_model.fee_model_label,
+            }
+            _finalize_batch_registry(
+                parent_run_id=run_id,
+                cohort_metadata=cohort_metadata,
+                db_path=run_dir / "_registry.sqlite",  # published transactionally with children
+            )
+            logger.info(
+                "[B-C-narrow] _finalize_batch_registry: parent batch_summary row written at "
+                "run_id=%s (engine_commit=%s, fee_model=%s, cohort_metadata fields=%d)",
+                run_id, CORRECTED_WF_ENGINE_COMMIT, _cost_model.fee_model_label, len(cohort_metadata),
+            )
+
+        block = _load_regime_block_config(env_config=env_config_override, regime_key=args.regime_key)
+        aggregate["regime_window"] = {"start": block["start"], "end": block["end"]}
+        _write_aggregate_summary(aggregate, run_dir / "holdout_summary.json")
+        validate_run(run_dir, expected_regime=args.regime_key)
+        write_candidate_manifest(run_dir)
+
+    run_dir = final_run_dir
 
     # Final stdout summary
     print("\n[Phase 2C eval gate] === AGGREGATE ===")

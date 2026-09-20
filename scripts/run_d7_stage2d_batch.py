@@ -65,6 +65,7 @@ from agents.critic.d7b_prompt import (  # noqa: E402
 from agents.critic.d7b_stub import StubD7bBackend  # noqa: E402
 from agents.critic.orchestrator import run_critic  # noqa: E402
 from agents.critic.replay import reconstruct_batch_context_at_position  # noqa: E402
+from agents.orchestrator.request_budget import settle_reservation
 from agents.orchestrator.budget_ledger import BudgetLedger  # noqa: E402
 
 
@@ -105,6 +106,7 @@ STAGE2D_ABORT_REASON_VOCAB: frozenset[str] = frozenset({
     "content_level_threshold",      # Rule (c), §7.3
     "per_call_cost_exceeded",       # Rule (d), §7.4
     "cumulative_cost_cap_exceeded", # Rule (e), §7.5
+    "budget_cap_exceeded",         # Pre-call reservation refused; request not sent.
     # Stage 2d-new per §7.7.
     "unexpected_skipped_source",    # Rule (g)
 })
@@ -162,6 +164,10 @@ STRUCTURAL_VARIANT_RISK_HIGH_THRESHOLD: float = 0.5
 
 class Stage2dStartupError(RuntimeError):
     """Startup-gate failure; maps to exit code 1, no aggregate written."""
+
+
+class Stage2dBudgetError(RuntimeError):
+    """The next request could not be reserved; preserve the partial sequence."""
 
 
 # ---------------------------------------------------------------------------
@@ -1043,23 +1049,37 @@ def _run_one_call(
     critic_dir = _critic_dir(config.raw_payload_root, STAGE2D_BATCH_UUID)
     critic_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = critic_dir / f"call_{position:04d}_prompt.txt"
-    prompt_path.write_text(prompt_text, encoding="utf-8")
+
 
     backend = _build_backend(config, position)
     estimated_cost = _estimated_cost_for_mode(config.stub)
 
-    row_id = ledger.write_pending(
+    estimator = getattr(backend, "reservation_cost_usd", None)
+    if callable(estimator):
+        estimated_cost = estimator(dsl, theme, batch_context)
+    # The live backend writes an exclusive prompt before its transport call.
+    # Stub/injected backends without raw retention leave ownership here.
+    if getattr(backend, "preserves_raw_payloads", False) is not True:
+        with prompt_path.open("x", encoding="utf-8") as handle:
+            handle.write(prompt_text)
+
+    row_id = ledger.reserve(
         batch_id=STAGE2D_BATCH_UUID,
         api_call_kind=config.api_call_kind_override,
         backend_kind="d7b_critic",
         call_role="critique",
         estimated_cost_usd=estimated_cost,
+        budget_scope=f"d7_stage2d:{STAGE2D_BATCH_UUID}",
+        scope_cap_usd=STAGE2D_TOTAL_COST_CAP_USD,
         now=request_ts,
         notes=(
             f"Stage 2d {backend_label}, position={position}, "
             f"firing_order={candidate['firing_order']}"
         ),
     )
+    if row_id is None:
+        raise Stage2dBudgetError("budget cap: cannot afford critic request reservation")
+
 
     # Deterministic ledger-cleanup path: if anything between write_pending
     # and finalize raises, mark the row crashed so it never lingers in
@@ -1072,10 +1092,10 @@ def _run_one_call(
 
         actual_cost = float(result.d7b_cost_actual_usd or 0.0)
 
-        ledger.finalize(
-            row_id,
+        settle_reservation(
+            ledger, row_id,
             actual_cost_usd=actual_cost,
-            now=response_ts,
+            billing_status=result.d7b_billing_status,
             input_tokens=result.d7b_input_tokens,
             output_tokens=result.d7b_output_tokens,
         )
@@ -1944,8 +1964,8 @@ def run_stage2d(config: Stage2dConfig) -> dict:
     """Patch 2+3a: startup gates + 200-record main loop + Lock 7 aborts.
 
     Sequence invariants (stub-run acceptance):
-      - ``completed_call_count``: ``STAGE2D_SOURCE_N`` on normal
-        completion; ``abort_at_call_index`` on abort.
+      - ``completed_call_count`` counts returned records. A pre-call budget
+        refusal records the next unexecuted candidate in ``abort_at_call_index``.
       - ``per_call_records`` length equals ``completed_call_count``.
       - ``critic_status_counts``: 3-counter with explicit enum validation.
       - ``write_completed_at``: always the final aggregate key.
@@ -2011,14 +2031,21 @@ def run_stage2d(config: Stage2dConfig) -> dict:
                 iso_now=config.now_iso_fn(),
             )
         else:
-            record = _run_one_call(
-                config=config,
-                candidate=candidate,
-                call_index=idx,
-                ledger=ledger,
-                inter_call_sleep_elapsed_seconds=inter_call_sleep_elapsed,
-                startup_prompt_template_sha256=config.prompt_template_sha,
-            )
+            try:
+                record = _run_one_call(
+                    config=config,
+                    candidate=candidate,
+                    call_index=idx,
+                    ledger=ledger,
+                    inter_call_sleep_elapsed_seconds=inter_call_sleep_elapsed,
+                    startup_prompt_template_sha256=config.prompt_template_sha,
+                )
+            except Stage2dBudgetError as exc:
+                sequence_aborted = True
+                abort_reason = "budget_cap_exceeded"
+                abort_at_call_index = idx
+                print(f"[stage2d] budget abort: {exc}", file=sys.stderr)
+                break
         per_call_records.append(record)
 
         # Track cost: synthetic records contribute 0 per C.7 ruling.

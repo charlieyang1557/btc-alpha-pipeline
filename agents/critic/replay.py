@@ -30,6 +30,7 @@ from agents.critic.batch_context import (
 from agents.proposer.stub_backend import classify_raw_json
 from factors.registry import FactorRegistry, get_registry
 from strategies.dsl import StrategyDSL
+from agents.proposer.response_artifacts import load_response_text
 
 
 def _load_stage2d_summary(
@@ -51,24 +52,8 @@ def _load_stage2d_summary(
 def _load_response_text(
     batch_uuid: str, position: int, stage2d_artifacts_root: Path,
 ) -> str:
-    """Load the raw response text for a specific call.
-
-    Handles both ``attempt_<NNNN>_response.txt`` (no retry) and
-    ``attempt_<NNNN>_retry_<K>_response.txt`` (last retry wins).
-    """
-    base = stage2d_artifacts_root / f"batch_{batch_uuid}"
-    primary = base / f"attempt_{position:04d}_response.txt"
-    if primary.exists():
-        return primary.read_text(encoding="utf-8")
-    # Fall back to retries: pick the highest retry index.
-    retries = sorted(
-        base.glob(f"attempt_{position:04d}_retry_*_response.txt")
-    )
-    if retries:
-        return retries[-1].read_text(encoding="utf-8")
-    raise FileNotFoundError(
-        f"no response payload for call {position:04d} under {base}/"
-    )
+    """Load the selected attempt, adapting legacy artifacts without mutation."""
+    return load_response_text(stage2d_artifacts_root / f"batch_{batch_uuid}", position)
 
 
 def _factor_set_from_call_record(call: dict) -> tuple[str, ...] | None:
@@ -176,8 +161,8 @@ def reconstruct_batch_context_at_position(
             f"position {position} has no theme; summary may be corrupt"
         )
 
-    raw_response = _load_response_text(
-        batch_uuid, position, stage2d_artifacts_root,
+    raw_response = load_response_text(
+        stage2d_artifacts_root / f"batch_{batch_uuid}", position, target,
     )
     reg = registry or get_registry()
     candidate = classify_raw_json(raw_response, registry=reg)

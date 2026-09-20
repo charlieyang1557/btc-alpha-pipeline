@@ -14,6 +14,8 @@ closeout SEAL per sealed §6 (vii)(c) inheritance.
 from __future__ import annotations
 
 import re
+import math
+
 from typing import Any
 
 from phase5.framing_pressure import MODE_TO_SECTION
@@ -348,9 +350,12 @@ def _render_markdown(section_6a: dict, section_6b: dict, section_6c: dict) -> st
     lines.append("")
     for block in section_6a["per_mode_finding_blocks"]:
         iv = block.get("indicator_value_reference")
-        iv_str = (
-            f"{iv['statistic']}={iv['value']:.6g}" if iv else "(no headline statistic)"
-        )
+        iv_str = "(no headline statistic)"
+        if iv:
+            value = iv.get("value")
+            rendered = (f"{value:.6g}" if isinstance(value, (int, float))
+                        and math.isfinite(value) else "unavailable")
+            iv_str = f"{iv['statistic']}={rendered}"
         lines.append(
             f"- **{block['display_name']}** — "
             f"binary detection status: {block['binary_detection_status']}; "

@@ -85,7 +85,11 @@ def compute_cost_drag(
 
     rho_values = np.asarray([r["rho"] for r in rho_per_candidate], dtype=float)
     p_value, n_eff = _wilcoxon_one_sided_less(rho_values)
-    detected = bool(np.isfinite(p_value) and p_value <= ALPHA)
+    # A finite all-zero sample is the specified valid negative. No finite
+    # observations is an indeterminate mode, never evidence of no detection.
+    has_finite_observations = bool(np.isfinite(rho_values).any())
+    detected = (bool(np.isfinite(p_value) and p_value <= ALPHA)
+                if has_finite_observations else None)
 
     finite_rho = rho_values[np.isfinite(rho_values)]
     mean_rho = float(np.mean(finite_rho)) if len(finite_rho) else float("nan")
@@ -152,6 +156,7 @@ def compute_cost_drag(
     return {
         "mode": "§2.b cost drag",
         "detected": detected,
+        "indeterminate_reason": None if has_finite_observations else "no finite observations",
         "p_value": p_value,
         "n_effective": n_eff,
         "alpha": ALPHA,

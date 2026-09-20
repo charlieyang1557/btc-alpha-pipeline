@@ -21,6 +21,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.floor_fixtures import with_window_positions
+
 import scripts.pathc_run_verdict as rv
 
 
@@ -75,7 +77,7 @@ def _fake_backtest_result(**kwargs):
         }
     r.start_date = r.equity_curve.index[0].to_pydatetime()
     r.end_date = r.equity_curve.index[-1].to_pydatetime()
-    return r
+    return with_window_positions(r, kwargs)
 
 
 def _tiny_features(tmp_path) -> str:
@@ -215,7 +217,7 @@ def test_run_verdict_integration_mocked_engine(tmp_path):
 # compute_train_floors (C7 integration gate)
 # ---------------------------------------------------------------------------
 
-def _train_mock(n_episodes: int, n_bars: int = 4000):
+def _train_mock(n_episodes: int, n_bars: int = 4000, **kwargs):
     """A mock engine returning a TRAIN-window result with n_episodes long->flat transitions."""
     idx = pd.date_range("2020-01-01", periods=n_bars, freq="h", tz="UTC")
     eq = pd.Series(10_000.0 * (1 + 1e-5) ** np.arange(n_bars), index=idx)
@@ -238,7 +240,7 @@ def _train_mock(n_episodes: int, n_bars: int = 4000):
     r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
     r.start_date = idx[0].to_pydatetime()
     r.end_date = idx[-1].to_pydatetime()
-    return r
+    return with_window_positions(r, kwargs)
 
 
 def test_compute_train_floors_h1_eligible_at_200_episodes():
@@ -246,7 +248,7 @@ def test_compute_train_floors_h1_eligible_at_200_episodes():
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(250),
+        run_backtest_fn=lambda **kw: _train_mock(250, **kw),
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -259,7 +261,7 @@ def test_compute_train_floors_h1_under_floor_is_indeterminate():
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(50),  # < 200
+        run_backtest_fn=lambda **kw: _train_mock(50, **kw),  # < 200
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -272,7 +274,7 @@ def test_compute_train_floors_h2_uses_zero_fraction_and_trade_count():
 
     floors = rv.compute_train_floors(
         hypotheses={"H2": build_h2_dsl(), "H3": build_h3_dsl()},
-        run_backtest_fn=lambda **kw: _train_mock(300),
+        run_backtest_fn=lambda **kw: _train_mock(300, **kw),
         train_windows=rv.load_train_windows(),
         git_sha="TEST",
     )
@@ -315,7 +317,7 @@ def test_compute_train_floors_h1_excludes_window_gap_boundary_episode():
         r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     floors = rv.compute_train_floors(
         hypotheses={"H1": build_h1_dsl()},
@@ -358,7 +360,7 @@ def test_sealed_tier6_dsr_v1_sha256_is_4_of_4_unchanged():
 # GAP 1 (C7 CLOSED): θ-resolution + frozen-θ floors
 # ---------------------------------------------------------------------------
 
-def _train_mock_episodes(n_episodes: int, n_bars: int = 4000):
+def _train_mock_episodes(n_episodes: int, n_bars: int = 4000, **kwargs):
     """A mock engine returning a TRAIN-window result with exactly n_episodes long->flat.
 
     The equity index spans 2020 so ``is_train=True`` in _fake_backtest_result logic.
@@ -385,7 +387,7 @@ def _train_mock_episodes(n_episodes: int, n_bars: int = 4000):
     r.metrics = {"sharpe_ratio": 0.0, "total_trades": len(trades)}
     r.start_date = idx[0].to_pydatetime()
     r.end_date = idx[-1].to_pydatetime()
-    return r
+    return with_window_positions(r, kwargs)
 
 
 def test_theta_resolution_stays_090_when_h1_episodes_gte_200(tmp_path):
@@ -400,7 +402,7 @@ def test_theta_resolution_stays_090_when_h1_episodes_gte_200(tmp_path):
         start = kw.get("start_date")
         is_train = start is not None and getattr(start, "year", 2026) <= 2024
         if is_train:
-            return _train_mock_episodes(250)
+            return _train_mock_episodes(250, **kw)
         return _fake_backtest_result(**kw)
 
     bundle = rv.run_verdict(
@@ -426,7 +428,7 @@ def test_theta_resolution_falls_to_085_when_h1_episodes_lt_200(tmp_path):
         if is_train:
             # Return <200 episodes regardless of strategy (covers both the 0.90 count
             # and the 0.85 recount — the test only verifies the gate resolves correctly).
-            return _train_mock_episodes(100)
+            return _train_mock_episodes(100, **kw)
         return _fake_backtest_result(**kw)
 
     bundle = rv.run_verdict(
@@ -451,7 +453,7 @@ def test_frozen_theta_floors_under_floor_leg_excluded_from_n_tier5_pass(tmp_path
         start = kw.get("start_date")
         is_train = start is not None and getattr(start, "year", 2026) <= 2024
         if is_train:
-            return _train_mock_episodes(50)
+            return _train_mock_episodes(50, **kw)
         # Use a fixed positive Sharpe for H1 to verify it's excluded.
         rng = np.random.default_rng(42)
         n = 320
@@ -473,7 +475,7 @@ def test_frozen_theta_floors_under_floor_leg_excluded_from_n_tier5_pass(tmp_path
         }
         r.start_date = r.equity_curve.index[0].to_pydatetime()
         r.end_date = r.equity_curve.index[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     bundle = rv.run_verdict(
         out,
@@ -538,7 +540,7 @@ def test_compute_basis_marginal_returns_d1_d2_per_hypothesis(tmp_path):
                      "max_drawdown": 0.0, "total_return": 0.0}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     from backtest.pathc_eval_gauntlet import build_all_hypotheses
     hyps = build_all_hypotheses()
@@ -584,7 +586,7 @@ def test_basis_marginal_d2_populated_when_patha_hypotheses_available(tmp_path):
                      "max_drawdown": 0.0, "total_return": 0.0}
         r.start_date = idx[0].to_pydatetime()
         r.end_date = idx[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     from backtest.pathc_eval_gauntlet import build_all_hypotheses
     hyps = {"H1": build_all_hypotheses()["H1"]}
@@ -636,7 +638,7 @@ def test_f3_caveat_present_when_under_determined_legs_nonempty(tmp_path):
         start = kw.get("start_date")
         is_train = start is not None and getattr(start, "year", 2026) <= 2024
         if is_train:
-            return _train_mock_episodes(50)  # < 200 → H1 INDETERMINATE
+            return _train_mock_episodes(50, **kw)  # < 200 → H1 INDETERMINATE
 
         # Forward: 0 trades, slightly positive Sharpe (thin + non-negative → under-determined)
         n = 320
@@ -658,7 +660,7 @@ def test_f3_caveat_present_when_under_determined_legs_nonempty(tmp_path):
         }
         r.start_date = r.equity_curve.index[0].to_pydatetime()
         r.end_date = r.equity_curve.index[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     bundle = rv.run_verdict(
         out,
@@ -842,7 +844,7 @@ def test_h2_derisk_occupancy_uses_regime_factor_fraction_not_long_fraction(tmp_p
                          "max_drawdown": 0.08, "total_return": 0.02}
         r.start_date = r.equity_curve.index[0].to_pydatetime()
         r.end_date = r.equity_curve.index[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     bundle = rv.run_verdict(
         out,
@@ -935,7 +937,7 @@ def test_run_verdict_survives_one_degenerate_forward_leg(tmp_path):
             r.run_id = f"fwd_{idx_n}"
         r.start_date = r.equity_curve.index[0].to_pydatetime()
         r.end_date = r.equity_curve.index[-1].to_pydatetime()
-        return r
+        return with_window_positions(r, kw)
 
     bundle = rv.run_verdict(
         out,

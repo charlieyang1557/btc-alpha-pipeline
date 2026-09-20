@@ -63,6 +63,10 @@ Usage:
 
 from __future__ import annotations
 
+from agents.orchestrator.request_budget import settle_reservation
+from agents.proposer.response_artifacts import load_response_text, resolve_response_path
+from pipeline_utils.logging_utils import sanitize_log_text
+
 import argparse
 import json
 import math
@@ -1145,7 +1149,11 @@ def run_stage2d(
 
         prompt_text = prompt.all_text()
         est_input_tokens = _estimate_input_tokens(prompt_text)
-        est_cost = compute_cost_usd(est_input_tokens, EST_OUTPUT_TOKENS)
+        est_cost = (
+            backend.reservation_cost_usd(ctx)
+            if isinstance(backend, SonnetProposerBackend)
+            else compute_cost_usd(est_input_tokens, EST_OUTPUT_TOKENS)
+        )
 
         # Cumulative Stage-2 monthly-spend catastrophic stop (pre-call).
         current_monthly = ledger.monthly_spent_usd(now=now)
@@ -1165,13 +1173,14 @@ def run_stage2d(
                 call_summaries.append(_truncated_call(j))
             break
 
-        if not ledger.can_afford(
-            batch_id=batch_id,
-            estimated_cost_usd=est_cost,
-            now=now,
+        ledger_row_id = ledger.reserve(
+            batch_id=batch_id, api_call_kind="proposer",
+            backend_kind="d6_proposer", call_role="propose",
+            estimated_cost_usd=est_cost, now=now,
             batch_cap_usd=STAGE2D_BATCH_CAP_USD,
-            monthly_cap_usd=STAGE2D_MONTHLY_CAP_USD,
-        ):
+            monthly_cap_usd=min(STAGE2D_MONTHLY_CAP_USD, STAGE2D_CUMULATIVE_CAP_USD),
+        )
+        if ledger_row_id is None:
             print(f"[Stage 2d] TRUNCATED at call {k}: cannot afford "
                   f"${est_cost:.6f}")
             truncated_at = k
@@ -1179,14 +1188,7 @@ def run_stage2d(
                 call_summaries.append(_truncated_call(j))
             break
 
-        ledger_row_id = ledger.write_pending(
-            batch_id=batch_id,
-            api_call_kind="proposer",
-            backend_kind="d6_proposer",
-            call_role="propose",
-            estimated_cost_usd=est_cost,
-            now=now,
-        )
+
 
         try:
             output = backend.generate(ctx)
@@ -1194,16 +1196,16 @@ def run_stage2d(
             ledger.mark_crashed(
                 ledger_row_id,
                 now=datetime.now(timezone.utc),
-                notes=f"generate() raised: {exc}",
+                notes=sanitize_log_text(f"generate() raised: {exc}"),
             )
             batch_status = f"crashed_at_call_{k}"
             early_stop_reason = "infrastructure_crash"
-            early_stop_detail = {"at_call": k, "error": str(exc)}
+            early_stop_detail = {"at_call": k, "error": sanitize_log_text(exc)}
             _atomic_write_json(partial_path, {
                 "config": _config_block(batch_status),
                 "batch_id": batch_id,
                 "batch_status": batch_status,
-                "crash_reason": str(exc),
+                "crash_reason": sanitize_log_text(exc),
                 "last_completed_call": k - 1,
                 "elapsed_seconds_so_far": round(
                     time.monotonic() - batch_start_time, 2),
@@ -1212,10 +1214,11 @@ def run_stage2d(
             raise
 
         actual_cost = output.cost_actual_usd
-        ledger.finalize(
-            ledger_row_id,
-            actual_cost_usd=actual_cost,
-            now=datetime.now(timezone.utc),
+        settle_reservation(
+            ledger, ledger_row_id, actual_cost_usd=actual_cost,
+            billing_status=output.telemetry.get("billing_status", "confirmed"),
+            input_tokens=output.telemetry.get("input_tokens"),
+            output_tokens=output.telemetry.get("output_tokens"),
         )
 
         records = ingest_output(state, output)
@@ -1273,34 +1276,22 @@ def run_stage2d(
                 D7B_STAGE2A_COST_CEILING_USD,
             )
             critic_row_id = None
+            critic_est_cost = 0.0
             if critic_d7b.mode == "live":
                 critic_now = datetime.now(timezone.utc)
-                # Cumulative monthly cap check (parallel to proposer
-                # cumulative gate at lines ~1086-1097).
-                critic_monthly_after = (
-                    ledger.monthly_spent_usd(now=critic_now)
-                    + D7B_STAGE2A_COST_CEILING_USD
+                estimator = getattr(critic_d7b, "reservation_cost_usd", None)
+                critic_est_cost = (
+                    estimator(cand.dsl, theme, critic_ctx) if callable(estimator)
+                    else D7B_STAGE2A_COST_CEILING_USD
                 )
-                if critic_monthly_after > STAGE2D_CUMULATIVE_CAP_USD:
-                    critic_skipped_budget = True
-                elif not ledger.can_afford(
-                    batch_id=batch_id,
-                    estimated_cost_usd=D7B_STAGE2A_COST_CEILING_USD,
-                    now=critic_now,
+                critic_row_id = ledger.reserve(
+                    batch_id=batch_id, api_call_kind="critic_d7b",
+                    backend_kind=BACKEND_KIND_D7B_CRITIC, call_role=CALL_ROLE_CRITIQUE,
+                    estimated_cost_usd=critic_est_cost, now=critic_now,
                     batch_cap_usd=STAGE2D_BATCH_CAP_USD,
-                    monthly_cap_usd=STAGE2D_MONTHLY_CAP_USD,
-                ):
-                    critic_skipped_budget = True
-
-                if not critic_skipped_budget:
-                    critic_row_id = ledger.write_pending(
-                        batch_id=batch_id,
-                        api_call_kind="critic_d7b",
-                        backend_kind=BACKEND_KIND_D7B_CRITIC,
-                        call_role=CALL_ROLE_CRITIQUE,
-                        estimated_cost_usd=D7B_STAGE2A_COST_CEILING_USD,
-                        now=critic_now,
-                    )
+                    monthly_cap_usd=min(STAGE2D_MONTHLY_CAP_USD, STAGE2D_CUMULATIVE_CAP_USD),
+                )
+                critic_skipped_budget = critic_row_id is None
 
             if critic_skipped_budget:
                 # Live critic gated out by affordability check; do NOT
@@ -1312,7 +1303,7 @@ def run_stage2d(
                 critic_result_dict = None
                 print(
                     f"[Stage 2d] critic skipped at call {k}: "
-                    f"affordability gate (estimated ${D7B_STAGE2A_COST_CEILING_USD} "
+                    f"affordability gate (estimated ${critic_est_cost} "
                     f"would exceed batch/monthly/cumulative cap)"
                 )
             else:
@@ -1320,16 +1311,15 @@ def run_stage2d(
                 critic_result_dict = cr.to_dict()
 
             if critic_row_id is not None and cr is not None:
-                # cr.d7b_cost_actual_usd is None when D7b never ran
-                # (e.g., d7a_error short-circuit). Finalize at $0 in
-                # that case — pre-charge represented the upper bound;
-                # if no API call, actual = 0 is correct.
+                # A missing usage report does not prove that no request was
+                # billed. Only explicit not_sent/confirmed metadata releases
+                # the reserve; unknown transport outcomes keep it charged.
                 actual_critic_cost = cr.d7b_cost_actual_usd or 0.0
                 try:
-                    ledger.finalize(
-                        critic_row_id,
+                    settle_reservation(
+                        ledger, critic_row_id,
                         actual_cost_usd=actual_critic_cost,
-                        now=datetime.now(timezone.utc),
+                        billing_status=cr.d7b_billing_status,
                         input_tokens=cr.d7b_input_tokens,
                         output_tokens=cr.d7b_output_tokens,
                     )
@@ -1391,8 +1381,14 @@ def run_stage2d(
 
         cardinality = "n/a"
         response_file = (summary_dir / f"attempt_{k:04d}_response.txt")
+        try:
+            response_file = resolve_response_path(
+                payload_dir / f"batch_{batch_id}", k, telemetry,
+            )
+        except FileNotFoundError:
+            pass
         if response_file.exists():
-            raw_text = response_file.read_text(encoding="utf-8")
+            raw_text = load_response_text(payload_dir / f"batch_{batch_id}", k, telemetry)
             cardinality = _classify_cardinality(raw_text)
         if _is_cardinality_violation(cardinality):
             cardinality_violation_count += 1
@@ -1423,6 +1419,9 @@ def run_stage2d(
         )
 
         call_summaries.append({
+            **{key: telemetry[key] for key in (
+                "selected_response_path", "selected_response_sha256", "billing_status",
+            ) if key in telemetry},
             "position": k,
             "theme": theme,
             "truncated_by_cap": False,

@@ -57,6 +57,7 @@ is idempotent and runs exactly once per database via
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -282,6 +283,9 @@ class BudgetLedger:
             conn.executescript(_SCHEMA_SQL)
             _migrate_backend_kind_call_role(conn)
             _migrate_input_output_tokens(conn)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(ledger)")}
+            if "budget_scope" not in columns:
+                conn.execute("ALTER TABLE ledger ADD COLUMN budget_scope TEXT")
 
     # ------------------------------------------------------------------
     # Mutations
@@ -313,7 +317,7 @@ class BudgetLedger:
         row remains ``pending`` and continues to count as spent at its
         ``estimated_cost_usd`` upper bound.
         """
-        if estimated_cost_usd < 0:
+        if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
             raise ValueError(
                 f"estimated_cost_usd must be >= 0; got {estimated_cost_usd!r}"
             )
@@ -352,6 +356,62 @@ class BudgetLedger:
             )
         return row_id
 
+    def reserve(
+        self, *, batch_id: str, api_call_kind: str, backend_kind: str,
+        call_role: str, estimated_cost_usd: float, now: datetime | None = None,
+        notes: str | None = None, batch_cap_usd: float = BATCH_CAP_USD,
+        monthly_cap_usd: float = MONTHLY_CAP_USD,
+        budget_scope: str | None = None, scope_cap_usd: float | None = None,
+    ) -> str | None:
+        """Atomically check both caps and insert a pre-charge, or return None.
+
+        BEGIN IMMEDIATE serializes check+insert across connections/processes.
+        Callers must not send when no reservation was returned.
+        """
+        for value in (estimated_cost_usd, batch_cap_usd, monthly_cap_usd):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("cost and caps must be finite and nonnegative")
+        if (budget_scope is None) != (scope_cap_usd is None):
+            raise ValueError("budget_scope and scope_cap_usd must be supplied together")
+        if scope_cap_usd is not None and (not math.isfinite(scope_cap_usd) or scope_cap_usd < 0):
+            raise ValueError("scope cap must be finite and nonnegative")
+        if backend_kind not in VALID_BACKEND_KINDS or call_role not in VALID_CALL_ROLES:
+            raise ValueError("invalid backend_kind or call_role")
+        instant = now or _utc_now()
+        start, end = _month_bounds(instant)
+        row_id = str(uuid.uuid4())
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            batch_spent = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(actual_cost, estimated_cost)), 0) "
+                "FROM ledger WHERE batch_id = ?", (batch_id,),
+            ).fetchone()[0]
+            monthly_spent = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(actual_cost, estimated_cost)), 0) "
+                "FROM ledger WHERE created_at_utc >= ? AND created_at_utc < ?",
+                (start, end),
+            ).fetchone()[0]
+            scope_spent = 0.0
+            if budget_scope is not None:
+                scope_spent = conn.execute(
+                    "SELECT COALESCE(SUM(COALESCE(actual_cost, estimated_cost)), 0) "
+                    "FROM ledger WHERE budget_scope = ?", (budget_scope,),
+                ).fetchone()[0]
+            if (batch_spent + estimated_cost_usd > batch_cap_usd or
+                    monthly_spent + estimated_cost_usd > monthly_cap_usd or
+                    (scope_cap_usd is not None and scope_spent + estimated_cost_usd > scope_cap_usd)):
+                conn.rollback()
+                return None
+            conn.execute(
+                "INSERT INTO ledger (id, batch_id, api_call_kind, backend_kind, "
+                "call_role, status, estimated_cost, created_at_utc, notes, budget_scope) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row_id, batch_id, api_call_kind, backend_kind, call_role,
+                 STATUS_PENDING, estimated_cost_usd, _iso_z(instant), notes, budget_scope),
+            )
+            conn.commit()
+        return row_id
+
     def finalize(
         self,
         row_id: str,
@@ -374,7 +434,7 @@ class BudgetLedger:
             ValueError: if the row is not in ``pending`` status (already
                 finalized or crashed — double-finalize is a bug).
         """
-        if actual_cost_usd < 0:
+        if not math.isfinite(actual_cost_usd) or actual_cost_usd < 0:
             raise ValueError(
                 f"actual_cost_usd must be >= 0; got {actual_cost_usd!r}"
             )
@@ -497,7 +557,7 @@ class BudgetLedger:
         Strictly inclusive of the cap (``<= cap``); a call that lands
         exactly on the cap is permitted once.
         """
-        if estimated_cost_usd < 0:
+        if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
             raise ValueError(
                 f"estimated_cost_usd must be >= 0; got {estimated_cost_usd!r}"
             )

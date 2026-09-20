@@ -11,6 +11,8 @@ network access.
 
 from __future__ import annotations
 
+from pipeline_utils.logging_utils import sanitize_log_text
+
 import time
 from typing import Literal
 
@@ -152,7 +154,7 @@ def run_critic(
         if callable(sig):
             critic_error_signature = sig()
         else:
-            critic_error_signature = f"{type(exc).__name__}: {str(exc)[:160]}"
+            critic_error_signature = sanitize_log_text(f"{type(exc).__name__}: {exc}")[:180]
         # If the live backend recorded a traceback artifact, populate it.
         backend_tb = getattr(d7b_backend, "_traceback_path", None)
         if callable(backend_tb):
@@ -197,6 +199,8 @@ def run_critic(
         d7b_output_tokens=d7b_metadata.get("output_tokens"),
         d7b_retry_count=d7b_metadata.get("retry_count", 0),
         d7b_scan_results=d7b_metadata.get("scan_results"),
+        d7b_billing_status=d7b_metadata.get("billing_status", "confirmed" if d7b_metadata.get("cost_actual_usd") is not None else "unknown"),
+        d7b_raw_response_sha256=d7b_metadata.get("raw_response_sha256"),
         critic_timing_ms={"d7a_ms": d7a_ms, "d7b_ms": d7b_ms},
         critic_error_signature=critic_error_signature,
         critic_error_full_path=critic_error_full_path,

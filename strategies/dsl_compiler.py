@@ -56,18 +56,11 @@ Hard design decisions (see blueprint/PHASE2_BLUEPRINT.md D2 and CLAUDE.md):
    The parquet is read in the strategy's ``__init__`` and stored as a
    timestamp→tuple dict. In ``next()`` we do one ``dict.get`` per bar.
 
-7. **``max_hold_bars`` is counted in signal bars, which equals
-   fill-to-fill bars**.
-   ``_entry_bar`` is stamped on the bar the entry signal fires. The
-   close is triggered when ``len(self) - _entry_bar >= max_hold_bars``.
-   Because both ``self.buy()`` and ``self.close()`` execute at the
-   next bar's open (Phase 1 execution convention), the 1-bar fill lag
-   applies symmetrically to both sides and cancels in the difference.
-   Therefore ``max_hold_bars = N`` means the position is held for
-   exactly N bars measured fill-to-fill (entry fill open → exit fill
-   open). Example: signal at bar K fills at K+1; with N=5 the close
-   signal fires at K+5 (since len-bar difference reaches 5 there) and
-   the close fills at K+6 — i.e. (K+6) − (K+1) = 5 bars in position.
+7. **``max_hold_bars`` is measured from the actual entry fill**.
+   The close signal is submitted one bar before the intended fill-to-fill
+   limit, preserving N bars on liquid feeds. A deferred exit can exceed that
+   limit; one pending order is retained until fill or cancellation.
+
 """
 
 from __future__ import annotations
@@ -771,6 +764,7 @@ def compile_dsl_to_strategy(
         )
 
         def __init__(self) -> None:
+            super().__init__()
             # Strategies inherit minperiod from child indicators, not from
             # self.addminperiod(). Install a dummy gate indicator so
             # next() fires only at len(self) >= effective_minperiod.
@@ -793,7 +787,6 @@ def compile_dsl_to_strategy(
             self._factor_rows = _features_to_lookup(
                 features_df, self._FACTORS_USED
             )
-            self._entry_bar: int | None = None
 
         def next(self) -> None:
             # Current & previous bar timestamps (naive UTC, per
@@ -802,16 +795,19 @@ def compile_dsl_to_strategy(
             prev_ts = self.data.datetime.datetime(-1)
 
             cur_row = self._factor_rows.get(cur_ts)
-            prev_row = self._factor_rows.get(prev_ts)
+            # Continuous predicates do not consume the previous row. Warmup
+            # NaNs are valid factor values; absent required timestamps are not.
+            prev_row = self._factor_rows.get(prev_ts) if uses_cross else cur_row
             if cur_row is None or prev_row is None:
-                # Missing bar in the feature parquet (should not happen
-                # for canonical data; guards against partial feeds).
+                missing_ts = cur_ts if cur_row is None else prev_ts
+                raise ValueError(f"Missing required feature row at {missing_ts} UTC")
+            if self._pending_order is not None:
                 return
 
             if not self.position:
                 if entry_eval(cur_row, prev_row):
                     if sizing_eval is None:
-                        self.buy()
+                        self._pending_order = self.buy()
                     else:
                         frac = sizing_eval(cur_row, prev_row)
                         # FRACTIONAL sizing. order_target_percent routes through
@@ -830,30 +826,18 @@ def compile_dsl_to_strategy(
                             / float(self.data.close[0])
                         )
                         if size > 0.0:
-                            self.buy(size=size)
-                        # frac == 0.0 (or size 0) -> decline the entry, stay flat.
-                        # _entry_bar is stamped below but only read in the
-                        # in-position branch (unreachable while flat), so a stale
-                        # stamp on a declined entry is harmless. Level-triggered
-                        # conditions re-evaluate next bar; cross operators
-                        # permanently miss the transition (intended zero-band
-                        # semantics).
-                    # Stamp on the signal bar. The 1-bar next-open fill
-                    # lag is symmetric on entry and exit, so signal-bar
-                    # counting == fill-to-fill duration. See module
-                    # docstring point 7.
-                    self._entry_bar = len(self)
+                            self._pending_order = self.buy(size=size)
+                        # A zero fraction declines entry; fill notifications
+                        # alone establish the holding clock.
                 return
 
             # In position: check exit conditions and max-hold.
             if max_hold_bars is not None and self._entry_bar is not None:
-                if len(self) - self._entry_bar >= max_hold_bars:
-                    self.close()
-                    self._entry_bar = None
+                if len(self) - self._entry_bar + 1 >= max_hold_bars:
+                    self._pending_order = self.close()
                     return
             if exit_eval(cur_row, prev_row):
-                self.close()
-                self._entry_bar = None
+                self._pending_order = self.close()
 
     CompiledStrategy.__name__ = f"Compiled_{_sanitize_for_classname(dsl.name)}"
     CompiledStrategy.__qualname__ = CompiledStrategy.__name__

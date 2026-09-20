@@ -934,9 +934,17 @@ class TestG6RegistryParentChildIntegrity:
         rather than batched SELECT for clearer per-field error messages on
         first failure (cohort-field-NULL drift class).
         """
-        from backtest.experiment_registry import get_connection, DEFAULT_DB_PATH
+        from backtest.experiment_registry import DEFAULT_DB_PATH
 
-        conn = get_connection(DEFAULT_DB_PATH)
+        if not DEFAULT_DB_PATH.exists():
+            pytest.skip(
+                "Phase 3 fire not yet executed — local registry does not exist; "
+                "G6 invariant check requires fire-time state. "
+                "Test will be exercised at Step 14.4 V4 gate run."
+            )
+        conn = sqlite3.connect(
+            DEFAULT_DB_PATH.resolve().as_uri() + "?mode=ro", uri=True
+        )
         conn.row_factory = sqlite3.Row
         try:
             cur = conn.cursor()

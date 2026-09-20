@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 
 from backtest.patha_train_sanity import in_train_window, load_train_windows
@@ -167,37 +168,15 @@ def compute_train_floors(
     *,
     git_sha: str = "PATHA_BUILD",
 ) -> dict[str, dict]:
-    """CONTRACT GAP 1: per-hypothesis TRAIN-window eligibility floors (LOCK Pre-reg 3).
+    """Eligibility floors from actual positions in independent TRAIN windows.
 
-    For each hypothesis, compile its gated DSL and run it over the TRAIN span via
-    the INJECTED engine (the SAME ``run_backtest_fn`` threaded through ``run_verdict``
-    — unit tests inject a MOCK; the real engine is reachable only behind the
-    PHASE_D_AUTHORIZED gate in ``main()``). Reconstruct the per-bar long/flat
-    position series (from the engine's trades over the equity index) restricted to
-    the TRAIN windows (2022 regime-holdout bars are filtered OUT of the counts),
-    then apply the per-class floor:
-
-      - **H1** (long-biased de-risk overlay): ``h1_floor`` on the flat-exit-episode
-        count (>= 200 defensive long->flat transitions over TRAIN — NOT occupancy).
-      - **H2 / H3** (state-class): ``h2h3_floor`` on ``zero_fraction < 0.50`` AND
-        ``>= 200`` TRAIN trades.
-
-    The engine is run over the full contiguous TRAIN span ``[min start, max end]``
-    with the compiled strategy's WARMUP_BARS prepended (full-history features so the
-    funding factors are warm), then the resulting position/trades are masked to the
-    TRAIN windows (``in_train_window``) so no 2022/validation bar enters a floor count.
-
-    Args:
-        hypotheses: Mapping of hypothesis id ("H1"/"H2"/"H3") -> gated DSL object.
-        run_backtest_fn: The injected engine callable (mock in tests; real only
-            behind the Phase-D gate).
-        train_windows: Train windows from ``load_train_windows`` (2020-2021 + 2023).
-        git_sha: Git sha to stamp (unused by the floor math; threaded for parity).
-
-    Returns:
-        ``{hyp_id: floor_dict}`` — H1 carries ``n_flat_exit_episodes``; H2/H3 carry
-        ``zero_fraction`` + ``n_trades``. Every dict carries ``eligible`` (bool) +
-        ``status`` (``ELIGIBLE`` / ``INDETERMINATE``).
+    Every contiguous window starts with fresh cash, no orders and no position.
+    WARMUP_BARS + 2 prior hours preload indicators only; the existing engine
+    timestamp gate suppresses all decisions before the window start. Full-history
+    feature values are causal and may use prior history, including the preceding
+    excluded year, but no orders or decision state carry through that year.
+    Terminal holdings contribute occupancy; no synthetic liquidation or cross-gap
+    exit is counted. Completed trades contribute the separate activity count.
     """
     from datetime import timedelta
 
@@ -205,64 +184,56 @@ def compute_train_floors(
         count_flat_exit_episodes,
         h1_floor_from_episodes,
         h2h3_floor,
-        position_series_from_trades,
         zero_fraction_from_positions,
     )
     from strategies.dsl_compiler import compile_dsl_to_strategy
+    from backtest.engine import _TestStartGatedStrategy
 
-    _ = git_sha  # reserved for parity with compute_funding_marginal (unused by floor math)
-    span_start = min(w[0] for w in train_windows)
-    span_end = max(w[1] for w in train_windows)
-    # end-day inclusive: extend to the end of the last train day.
-    span_end = pd.Timestamp(span_end) + pd.Timedelta(days=1) - pd.Timedelta(hours=1)
+    _ = git_sha
+    if not train_windows:
+        raise ValueError("train_windows must contain at least one contiguous window")
 
     floors: dict[str, dict] = {}
     for key, dsl in hypotheses.items():
         strat = compile_dsl_to_strategy(dsl, write_manifest=False)
         warmup_bars = int(getattr(strat, "WARMUP_BARS", 0) or 0)
-        feed_start = pd.Timestamp(span_start) - timedelta(hours=warmup_bars)
-        res = run_backtest_fn(
-            strategy_cls=strat,
-            start_date=feed_start.to_pydatetime(),
-            end_date=pd.Timestamp(span_end).to_pydatetime(),
-            execution_config_path=Path(ANCHOR),
-            write_registry=False,
-        )
-        # Restrict the bar index to TRAIN windows only (drops warmup-prepend +
-        # the interleaved 2022 regime-holdout + any post-span bars).
-        eq_idx = pd.DatetimeIndex(res.equity_curve.index)
-        train_mask = eq_idx.to_series().apply(
-            lambda t: in_train_window(pd.Timestamp(t), train_windows)
-        ).to_numpy()
-        train_idx = eq_idx[train_mask]
-        trades = list(getattr(res, "trades", []) or [])
-        # Keep only trades whose ENTRY falls in a train window (so a 2022 / pre-span
-        # warmup trade does not inflate the floor counts).
-        train_trades = [
-            t for t in trades
-            if t.get("entry_time_utc") is not None
-            and in_train_window(pd.Timestamp(t["entry_time_utc"]), train_windows)
-        ]
-        position = position_series_from_trades(train_idx, train_trades)
+        position_parts = []
+        train_trades = []
+        episodes = 0
+        for w_lo, w_hi in train_windows:
+            lo = pd.Timestamp(w_lo)
+            hi = pd.Timestamp(w_hi) + pd.Timedelta(days=1) - pd.Timedelta(hours=1)
+            if lo.tzinfo is not None:
+                lo = lo.tz_convert("UTC").tz_localize(None)
+            if hi.tzinfo is not None:
+                hi = hi.tz_convert("UTC").tz_localize(None)
+            wrapped = _TestStartGatedStrategy.make_wrapped_class(strat, lo.to_pydatetime())
+            res = run_backtest_fn(
+                strategy_cls=wrapped,
+                start_date=(lo - timedelta(hours=warmup_bars + 2)).to_pydatetime(),
+                end_date=hi.to_pydatetime(),
+                execution_config_path=Path(ANCHOR),
+                write_registry=False,
+            )
+            positions = getattr(res, "positions", None)
+            if not isinstance(positions, pd.Series) or not positions.index.equals(res.equity_curve.index):
+                raise ValueError("Train floors require per-bar positions aligned to equity")
+            idx = pd.to_datetime(positions.index, utc=True).tz_localize(None)
+            mask = (idx >= lo) & (idx <= hi)
+            values = positions.to_numpy(dtype=float)[mask]
+            if not np.all(np.isfinite(values)) or np.any(values < 0):
+                raise ValueError("Train floors require finite long/flat broker positions")
+            position = (values > 0).astype(int)
+            position_parts.extend(position.tolist())
+            episodes += count_flat_exit_episodes(position)
+            for trade in res.trades:
+                entered = pd.to_datetime(trade["entry_time_utc"], utc=True).tz_localize(None)
+                if not lo <= entered <= hi:
+                    raise ValueError("Train window contains a pre-window or post-window entry")
+                train_trades.append(trade)
 
+        position = np.asarray(position_parts, dtype=int)
         if key == "H1":
-            # FIX (2-leg review MEDIUM): count flat-exit episodes PER CONTIGUOUS TRAIN
-            # WINDOW separately, never across the 2021->2023 discontinuity. A trade
-            # that ENTERS in train (e.g. late 2021) but EXITS in the excluded 2022
-            # holdout shows LONG through the last 2021 train bar; the next train bar
-            # (2023-01-01) is FLAT, manufacturing a spurious long->flat transition at
-            # the window-gap boundary. That flat is a window-gap artifact, NOT a real
-            # funding-tail-gate firing, so it must not count toward the H1 >=200 floor.
-            # Summing per-window counts (each window's position reconstructed over only
-            # its own bars) excludes the boundary transition while preserving every
-            # real within-window flat-exit episode.
-            episodes = 0
-            for w_lo, w_hi in train_windows:
-                w_idx = train_idx[train_idx.to_series().apply(
-                    lambda t, lo=w_lo, hi=w_hi: in_train_window(pd.Timestamp(t), [(lo, hi)])
-                ).to_numpy()]
-                w_position = position_series_from_trades(w_idx, train_trades)
-                episodes += count_flat_exit_episodes(w_position)
             floor = h1_floor_from_episodes(episodes)
             floors[key] = {
                 "eligible": floor["eligible"],

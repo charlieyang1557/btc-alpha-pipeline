@@ -189,6 +189,15 @@ def _make_three_run_set(tmp_path: Path) -> tuple[Path, Path, Path]:
                 schema_version=ARTIFACT_SCHEMA_VERSION_PHASE2C_7_1,
                 regime_key="v2.validation", regime_label="validation_2024",
             ))
+    from scripts.run_phase2c_evaluation_gate import _write_aggregate_csv
+    for run in (audit_v1, audit_2024, audit_2024_filt):
+        summaries = [json.loads(p.read_text()) for p in sorted(run.glob("*/holdout_summary.json"))]
+        aggregate = {key: summaries[0][key] for key in
+                     ("run_id", "source_batch_id", "current_git_sha", "regime_key", "regime_label")}
+        aggregate["counts"] = {"total": len(summaries)}
+        (run / "holdout_summary.json").write_text(json.dumps(aggregate))
+        _write_aggregate_csv(summaries, run / "holdout_results.csv")
+
     return audit_v1, audit_2024, audit_2024_filt
 
 

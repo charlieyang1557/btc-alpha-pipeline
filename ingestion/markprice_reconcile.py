@@ -20,7 +20,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import logging
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -34,12 +33,9 @@ from ingestion.validators import save_report, validate_markprice
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%SZ",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+from pipeline_utils.logging_utils import configure_logging
+
+logger = configure_logging(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -55,7 +51,7 @@ QUALITY_DIR = PROJECT_ROOT / "data" / "quality"
 SOURCE_PRIORITY = {"binance_vision": 0, "ccxt_binance": 1}
 
 
-def archive_file(file_path: Path, archive_dir: Path = ARCHIVE_DIR) -> Path | None:
+def archive_file(file_path: Path, archive_dir: Path | None = None) -> Path | None:
     """Archive the current canonical mark-price file before overwriting.
 
     Creates a timestamped copy in `archive_dir` (default data/raw/archive/).
@@ -71,6 +67,7 @@ def archive_file(file_path: Path, archive_dir: Path = ARCHIVE_DIR) -> Path | Non
         logger.warning("No file to archive: %s", file_path)
         return None
 
+    archive_dir = ARCHIVE_DIR if archive_dir is None else archive_dir
     archive_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive_name = f"{file_path.stem}_{timestamp}{file_path.suffix}"
@@ -95,19 +92,27 @@ def reconcile_markprice(
     Returns:
         Tuple of (merged DataFrame, stats dict). Output PK is unique + sorted.
     """
+    # Capture one UTC cutoff for both inputs; never promote unfinished closes.
+    cutoff = pd.Timestamp(datetime.now(timezone.utc))
+    for label, frame in (("existing", existing_df), ("incoming", new_df)):
+        report = validate_markprice(frame)
+        if not report["ok"]:
+            raise ValueError(f"Invalid {label} markprice data: {report['errors']}")
+        if (frame["open_time_utc"] + pd.Timedelta(hours=1) > cutoff).any():
+            raise ValueError(f"{label} markprice contains an unfinished/partial candle; only closed bars can reconcile")
     rows_before = len(existing_df)
     rows_new = len(new_df)
 
-    combined = pd.concat([existing_df, new_df], ignore_index=True)
+    combined = pd.concat([existing_df.assign(_incoming=0), new_df.assign(_incoming=1)], ignore_index=True)
     combined = combined.sort_values("open_time_utc").reset_index(drop=True)
 
     # Deduplicate on open_time_utc, keeping binance_vision over ccxt_binance.
     combined["_source_priority"] = combined["source"].map(SOURCE_PRIORITY).fillna(99)
     combined = combined.sort_values(
-        ["open_time_utc", "_source_priority"]
+        ["open_time_utc", "_source_priority", "_incoming"], ascending=[True, True, False], kind="stable"
     ).reset_index(drop=True)
     combined = combined.drop_duplicates(subset=["open_time_utc"], keep="first")
-    combined = combined.drop(columns=["_source_priority"])
+    combined = combined.drop(columns=["_source_priority", "_incoming"])
     combined = combined.sort_values("open_time_utc").reset_index(drop=True)
 
     rows_deduped = rows_before + rows_new - len(combined)
@@ -153,7 +158,11 @@ def main() -> int:
     new_df = pd.read_parquet(new_path)
     logger.info("  New rows: %d", len(new_df))
 
-    merged_df, stats = reconcile_markprice(existing_df, new_df)
+    try:
+        merged_df, stats = reconcile_markprice(existing_df, new_df)
+    except ValueError as exc:
+        logger.error("Refusing markprice reconciliation: %s", exc)
+        return 1
 
     logger.info("Reconciliation stats:")
     logger.info("  Rows before:  %d", stats["rows_before"])

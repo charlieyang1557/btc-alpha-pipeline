@@ -129,16 +129,16 @@ class TestParseDatatableResponse:
 
 
 class TestBankruptcyEvaluation:
-    def test_pass_when_series_extends_through_and_collapses(self):
+    def test_low_price_is_only_a_proxy(self):
         rows = [
             PriceRow(date(2008, 9, 8), 14.15, 14.15),
             PriceRow(date(2008, 9, 12), 3.65, 3.65),
             PriceRow(date(2008, 9, 17), 0.13, 0.13),
         ]
         result = evaluate_ticker(_bankruptcy_exp(), rows)
-        assert result["verdict"] == "PASS"
-        assert result["extends_through_delisting"] is True
-        assert result["terminal_captured"] is True
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_series_reaches_proxy_date"] is True
+        assert result["price_proxy_matches"] is True
 
     def test_silent_stop_before_delisting_fails(self):
         # Series truncated at the last pre-bankruptcy NYSE close — the
@@ -148,8 +148,8 @@ class TestBankruptcyEvaluation:
             PriceRow(date(2008, 9, 12), 3.65, 3.65),
         ]
         result = evaluate_ticker(_bankruptcy_exp(), rows)
-        assert result["verdict"] == "FAIL"
-        assert result["extends_through_delisting"] is False
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_series_reaches_proxy_date"] is False
 
     def test_nonzero_terminal_price_fails(self):
         # Extends past the filing date but never registers the collapse.
@@ -158,13 +158,13 @@ class TestBankruptcyEvaluation:
             PriceRow(date(2008, 9, 30), 2.50, 2.50),
         ]
         result = evaluate_ticker(_bankruptcy_exp(), rows)
-        assert result["verdict"] == "FAIL"
-        assert result["extends_through_delisting"] is True
-        assert result["terminal_captured"] is False
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_series_reaches_proxy_date"] is True
+        assert result["price_proxy_matches"] is False
 
     def test_no_data_is_fail_with_status(self):
         result = evaluate_ticker(_bankruptcy_exp(), [])
-        assert result["verdict"] == "FAIL"
+        assert result["verdict"] == "INCOMPLETE"
         assert result["status"] == "no_data"
 
 
@@ -174,14 +174,14 @@ class TestBankruptcyEvaluation:
 
 
 class TestCashMergerEvaluation:
-    def test_pass_at_cash_price(self):
+    def test_near_cash_price_is_only_a_proxy(self):
         rows = [
             PriceRow(date(2022, 10, 26), 53.35, 53.35),
             PriceRow(date(2022, 10, 27), 53.86, 53.86),
         ]
         result = evaluate_ticker(_merger_exp(), rows)
-        assert result["verdict"] == "PASS"
-        assert result["terminal_captured"] is True
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_proxy_matches"] is True
 
     def test_far_from_cash_price_fails(self):
         rows = [
@@ -189,21 +189,21 @@ class TestCashMergerEvaluation:
             PriceRow(date(2022, 10, 27), 44.00, 44.00),
         ]
         result = evaluate_ticker(_merger_exp(), rows)
-        assert result["verdict"] == "FAIL"
-        assert result["terminal_captured"] is False
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_proxy_matches"] is False
 
     def test_truncated_before_close_date_fails(self):
         rows = [PriceRow(date(2022, 9, 30), 43.90, 43.90)]
         result = evaluate_ticker(_merger_exp(), rows)
-        assert result["verdict"] == "FAIL"
-        assert result["extends_through_delisting"] is False
+        assert result["verdict"] == "INCOMPLETE"
+        assert result["price_series_reaches_proxy_date"] is False
 
     def test_uses_unadjusted_close_for_price_match(self):
         # closeadj may drift from close via retroactive adjustments; the
         # cash-price comparison must use the raw close field.
         rows = [PriceRow(date(2022, 10, 27), 53.86, 48.20)]
         result = evaluate_ticker(_merger_exp(), rows)
-        assert result["verdict"] == "PASS"
+        assert result["verdict"] == "INCOMPLETE"
 
 
 # ---------------------------------------------------------------------------
@@ -294,3 +294,34 @@ class TestExpectationsPrecommitted:
 
     def test_kinds_are_valid(self):
         assert all(e.kind in ("bankruptcy", "cash_merger") for e in EXPECTATIONS)
+
+
+def test_price_proxies_cannot_establish_terminal_total_return():
+    # Both passed previously although neither row establishes cancellation or
+    # the shareholder's merger distribution and total return.
+    bankruptcy = evaluate_ticker(_bankruptcy_exp(), [PriceRow(date(2008, 9, 17), .13, .13)])
+    merger = evaluate_ticker(_merger_exp(), [PriceRow(date(2022, 10, 27), 53.86, 53.86)])
+    assert bankruptcy["verdict"] == "INCOMPLETE"
+    assert merger["verdict"] == "INCOMPLETE"
+    assert bankruptcy["terminal_captured"] is None
+    assert merger["terminal_captured"] is None
+    assert overall_verdict([bankruptcy, merger])["h2_verdict"] == "INCOMPLETE"
+    assert "total_return" in bankruptcy["required_terminal_evidence"]
+
+
+def test_http_error_does_not_publish_vendor_secret(tmp_path, monkeypatch, caplog):
+    import json
+    import requests
+    from scripts import equities_spotcheck as spotcheck
+    sentinel = "OFFLINE_VENDOR_SECRET_7F8F"
+    monkeypatch.setattr("sys.argv", ["equities_spotcheck", "--api-key", sentinel,
+                                   "--out-dir", str(tmp_path)])
+    def fail(*args, **kwargs):
+        raise requests.HTTPError(f"403 for url: https://data.nasdaq.com/v3/SEP?api_key={sentinel}")
+    monkeypatch.setattr(spotcheck, "fetch_sharadar_sep", fail)
+    assert spotcheck.main() == 0
+    assert sentinel not in caplog.text
+    for path in tmp_path.iterdir():
+        assert sentinel not in path.read_text()
+    report = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert report["overall"]["h2_verdict"] == "INCOMPLETE"
