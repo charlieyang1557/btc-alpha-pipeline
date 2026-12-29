@@ -1,21 +1,36 @@
 # BTC Alpha Pipeline
 
+## What this found
+
+Of 993 LLM-generated candidates, 39 passed a four-regime risk-and-performance screen (3.9%; Wilson 95% interval: 2.9% to 5.3%). [Screening results](docs/closeout/PHASE2C_15_RESULTS.md).  
+At modeled trading costs of 15 bps per side, neither group met the pre-registered forward-persistence criterion: 11/22 and 7/17 had positive Sharpe, below the required 17 and 13. [Forward results](docs/closeout/PHASE4_RESULTS.md).  
+Of six pre-registered diagnostic checks, only cost drag triggered; the other explanations were not ruled out. [Diagnostic results](data/phase5_diagnostic/execution_session_1_v1/execution_summary.md).
+
 A quantitative research pipeline for discovering, testing, and validating BTC trading
 strategies.
 
-This repo is an active pre-MVP research system. The emphasis is not on shipping a
-trading bot as quickly as possible, but on building the data, backtesting, evaluation,
-and research-discipline infrastructure needed to avoid common quant mistakes like
-look-ahead bias, data leakage, and backtest overfitting.
+The system combines data ingestion, backtesting, AI-assisted hypothesis generation,
+and pre-registered evaluation. It is research software, not a production trading bot.
 
 ## Current Status
 
-BTC research remains frozen. Current work is audit repair plus equities data
-feasibility and an unlocked confirmatory-design draft. See the authoritative
-[current operating state](docs/CURRENT_STATE.md), including historical-result
-limits and remaining data/statistical gates.
+The single-asset directional BTC research frame is **frozen**, as recorded in the
+[June 2, 2026 decision](docs/phase5/POST_PATHD_FREEZE_NOTE.md). Subsequent strategy
+investigations did not produce a confirmable edge in the tested configurations.
+A later [power study](docs/phase5/EVAL_GATE_POWER_STUDY.md), checked with Monte Carlo
+simulation, also found that the project's confirmation gate had limited power for
+modest edges under the available out-of-sample designs. This does not establish
+that no edge exists.
 
-Completed:
+The [estimand-deployability study](docs/phase5/ESTIMAND_DEPLOYABILITY_CONFIRMATION.md)
+closed the proposed evaluation-layer change as a build-now option. Additional
+forward data and structurally different research approaches remain deferred
+possibilities, not active commitments. See [CLAUDE.md](CLAUDE.md) and the
+[phase history](docs/phase_marker_history.md) for the full decision record.
+
+US equities research is paused, and [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) has the latest project status.
+
+Selected completed work:
 
 - Validated BTC/USDT hourly OHLCV ingestion from Binance Vision and CCXT
 - Parquet-based market data storage with schema and quality checks
@@ -29,21 +44,18 @@ Completed:
 - Evaluation-gate cycle (Phase 2C): single- and multi-regime evaluation,
   multiple-testing and Sharpe deflation screens, methodology consolidation,
   breadth-expansion fire, main-fire cohort (PHASE2C_3 through PHASE2C_15)
-- Forward-persistence test (Phase 4): pre-registered binomial test on the
-  PHASE2C_15 cohort over a 2026-01-01 forward window at 15bps.
+- Forward-persistence test (Phase 4): pre-registered binomial tests on the
+  PHASE2C_15 cohort over a 2026-01-01 forward window at 15 bps per side.
   **Result: no forward persistence detected at the pre-registered success
   criterion.** Sealed at tag `phase4-forward-test-v1`.
 - Diagnostic attribution (Phase 5): six pre-registered per-mode indicators
-  applied to the Phase 4 null result. **Result: single firing failure mode —
-  §2.b cost drag (Wilcoxon `p = 1.82e-12`).** Successor-cycle class:
-  cost-model investigation (gross-vs-realistic decomposition) eligible.
-  Sealed at tag `phase5-diagnostic-execution-v1`.
-
-In progress:
-
-- Correctness and reproducibility repairs from the September repository audit.
-- Equities data feasibility; terminal-return evidence remains a prerequisite.
-- Equities confirmatory design remains a draft, with statistical choices still to lock.
+  applied to the Phase 4 null result. **Result: only the cost-drag indicator
+  triggered (Wilcoxon `p = 1.82e-12`).** Other modes were not detected,
+  rather than ruled out. Sealed at tag `phase5-diagnostic-execution-v1`.
+- Evaluation-gate power study and Monte Carlo validation: limited confirmation
+  power for modest edges under the available out-of-sample designs.
+- Estimand-deployability confirmation: the proposed evaluation-layer change
+  did not meet the pre-registered build threshold.
 
 Parked (complete but not merged):
 
@@ -53,7 +65,6 @@ Parked (complete but not merged):
 
 Not yet:
 
-- Cost-model investigation cycle (eligible successor to Phase 5)
 - Production live trading
 - Capital allocation automation
 - Public performance claims
@@ -133,10 +144,12 @@ btc-alpha-pipeline/
   evaluation, multiple-testing and Sharpe-deflation screens, methodology
   consolidation, breadth-expansion, main-fire cohort (sub-phases 1-15 sealed)
 - **Phase 2.5** — factor bandit + semantic dedup (parked on side branch)
-- **Phase 4** — forward-persistence test (sealed; null result at 15bps)
-- **Phase 5** — diagnostic attribution cycle (sealed; cost-drag identified)
-- **Path 3 and later methodology work** — historical decisions retained in the methodology corpus; see the current-state index for active scope.
-- **Future** — eligible research only after a new decision; paper trading, risk layer, live execution remain unimplemented.
+- **Phase 4** — forward-persistence test (sealed; null result at 15 bps per side)
+- **Phase 5** — diagnostic attribution cycle (sealed; cost-drag indicator triggered)
+- **Path 3** — methodology consolidation (see phase history)
+- **Subsequent research** — single-asset strategy investigations, confirmation-power
+  analysis, and evaluation-layer studies; see Current Status above
+- **Deferred directions** — additional forward data and separately scoped research approaches
 
 ## Getting Started
 
@@ -178,7 +191,7 @@ Phase blueprints:
 - [Phase 1 Blueprint](blueprint/PHASE1_BLUEPRINT.md) — backtesting plan
 - [Phase 2 Blueprint](blueprint/PHASE2_BLUEPRINT.md) — AI-assisted research design
 
-Recent sealed closeouts and decisions:
+Results and research decisions:
 
 - [Phase 2C-15 Results](docs/closeout/PHASE2C_15_RESULTS.md) — main-fire cohort
 - [Phase 4 Results](docs/closeout/PHASE4_RESULTS.md) — forward-persistence test
@@ -188,6 +201,9 @@ Recent sealed closeouts and decisions:
 - [Path 3 Scoping Decision](docs/path3/PATH3_METHODOLOGY_CONSOLIDATION_SCOPING_DECISION.md)
 - [Path 3 Sub-spec](docs/path3/PATH3_METHODOLOGY_CONSOLIDATION_SUBSPEC.md)
 - [WF Test Boundary Semantics](docs/decisions/WF_TEST_BOUNDARY_SEMANTICS.md) — corrected-engine consumption discipline
+- [Post-Path-D Freeze Decision](docs/phase5/POST_PATHD_FREEZE_NOTE.md) — scope and reasons for pausing this research frame
+- [Evaluation-Gate Power Study](docs/phase5/EVAL_GATE_POWER_STUDY.md) — confirmation-power analysis and Monte Carlo validation
+- [Estimand-Deployability Confirmation](docs/phase5/ESTIMAND_DEPLOYABILITY_CONFIRMATION.md) — evaluation-layer follow-up and no-build result
 
 ## Disclaimer
 
