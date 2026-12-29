@@ -14,8 +14,8 @@ Coverage scope (Contract 2.0.3 + 2.0.4 + 2.0.6 (d) per parent plan v5):
   returns exactly one row with 14 Contract 2.0.5 header fields populated.
 - 5 failure-mode fail-closed branches:
   1. Duplicate run_id → IntegrityError
-  2. Missing hypothesis_hash → ValueError (DS8 PENDING; xfail; see method)
-  3. Missing batch_id → ValueError (DS8 PENDING; xfail; see method)
+  2. Missing hypothesis_hash with batch_id → ValueError
+  3. Missing batch_id with hypothesis_hash → ValueError
   4. cost_anchor_id tamper via object.__setattr__ → ValueError per SYS5
   5. Un-mapped canonicalized execution_config_path via LineageContext
      construction → ValueError
@@ -39,15 +39,9 @@ Hermetic isolation discipline per §2.3.9 + T1.4 B3.4 precedent:
 - DEFAULT_DB_PATH monkeypatch BEFORE any _write_to_registry call.
 - create_table() per test for full 14-Contract-2.0.5 schema availability.
 
-DS8 PENDING (deferred to Charlie register; surface at Implementation PFR rounds):
-- §2.3.4 + §2.3.5 test the strict-interpretation of Contract 2.0.6 (d)
-  ("Missing hypothesis_hash/batch_id: fail closed"). Current engine accepts
-  None per Phase 1A baseline pattern (CLAUDE.md per backtest/engine.py:903
-  comment "NULL for hand-written"). Tests use pytest.mark.xfail(strict=True)
-  to surface the spec-vs-implementation gap without blocking the suite;
-  Charlie register required for either (a) T1.3 corrective adding strict
-  rejection OR (b) Contract 2.0.6 (d) spec clarification on conditional
-  Phase 2+ rejection scope.
+DS8 identifier pairing:
+- Non-summary runs supply both identifiers or neither. Batch summaries
+  can identify a batch without identifying a single hypothesis.
 
 DS6 LOCK (subagent recommendation):
 - §2.3.10 Edge B (case-only mismatch) covered at LineageContext-construction
@@ -157,8 +151,8 @@ class TestT1_5_RegistryIntegrity:
     7 test methods per Path B narrow scope:
     - test_triple_resolution_happy_path — Contract 2.0.3 triple linkage
     - test_failure_1_duplicate_run_id — SQLite UNIQUE PRIMARY KEY
-    - test_failure_2_missing_hypothesis_hash — DS8 PENDING (xfail)
-    - test_failure_3_missing_batch_id — DS8 PENDING (xfail)
+    - test_failure_2_missing_hypothesis_hash — DS8 identifier pairing
+    - test_failure_3_missing_batch_id — DS8 identifier pairing
     - test_failure_4_cost_anchor_id_tamper_via_setattr — Contract 2.0.4 +
       T1.1 SYS5 revalidate_for_write cross-reference
     - test_failure_5_unmapped_path_via_lineage_context_construction —
@@ -369,34 +363,10 @@ class TestT1_5_RegistryIntegrity:
             f"constraint in message; got: {exc_info.value!r}"
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DS8 PENDING Charlie register on strict-vs-conditional "
-            "hypothesis_hash rejection scope per sub-plan §2.3.4 + §8.2 "
-            "DS8 named sub-decision. Current engine accepts hypothesis_hash=None "
-            "per Phase 1A baseline pattern (backtest/engine.py:903 comment "
-            "'NULL for hand-written'). Spec Contract 2.0.6 (d) says 'Missing "
-            "hypothesis_hash: fail closed'; spec-vs-implementation gap; T1.3 "
-            "corrective work OR spec clarification required at fresh Charlie "
-            "register-event (NOT T1.5 in-scope per §3.2 failure handling). "
-            "When DS8 resolves: remove xfail (if strict adopted) OR remove "
-            "test method (if conditional adopted with Phase 1A None-permitted)."
-        ),
-    )
     def test_failure_2_missing_hypothesis_hash(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Missing hypothesis_hash fails closed (DS8 PENDING; xfail).
-
-        Per Contract 2.0.6 (d) line 195: "Missing hypothesis_hash: fail
-        closed." Engine MUST surface field-name in error message.
-
-        DS8 SPEC-VS-IMPLEMENTATION GAP: current engine accepts None
-        (intended for Phase 1A hand-written baselines per CLAUDE.md);
-        this test xfails strict-mode pending Charlie register on T1.3
-        corrective vs spec clarification.
-        """
+        """Reject a run with batch_id but no hypothesis_hash."""
         import backtest.experiment_registry as registry_mod
         from backtest.engine import _write_to_registry
 
@@ -428,36 +398,10 @@ class TestT1_5_RegistryIntegrity:
             f"got {len(rows)} rows with run_id='missing-hh-run-id'"
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "DS8 PENDING Charlie register on strict-vs-conditional batch_id "
-            "rejection scope per sub-plan §2.3.5 + §8.2 DS8 named sub-decision. "
-            "Current engine accepts batch_id=None per Phase 1A pre-batch run "
-            "pattern (backtest/engine.py:902 comment 'NULL for pre-batch runs'). "
-            "Spec Contract 2.0.6 (d) says 'Missing batch_id: fail closed'; "
-            "spec-vs-implementation gap; T1.3 corrective work OR spec "
-            "clarification required at fresh Charlie register-event (NOT T1.5 "
-            "in-scope per §3.2 failure handling). When DS8 resolves: remove "
-            "xfail (if strict adopted) OR remove test method (if conditional "
-            "adopted with Phase 1A None-permitted) OR edit assertion (if "
-            "Contract 2.0.6 (d) amended to permit None for specific lifecycle "
-            "states). Symmetric framework with test_failure_2_missing_hypothesis_hash "
-            "per Codex IPFR LOW 2026-05-24."
-        ),
-    )
     def test_failure_3_missing_batch_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Missing batch_id fails closed (DS8 PENDING; xfail).
-
-        Per Contract 2.0.6 (d) line 196: "Missing batch_id: fail closed."
-        Per Contract 2.0.3 line 86: source_batch_id (artifact field) aliases
-        registry batch_id; alias resolution discipline verified by surfacing
-        EITHER name in error message.
-
-        DS8 SPEC-VS-IMPLEMENTATION GAP per test_failure_2 framework.
-        """
+        """Reject a run with hypothesis_hash but no batch_id."""
         import backtest.experiment_registry as registry_mod
         from backtest.engine import _write_to_registry
 

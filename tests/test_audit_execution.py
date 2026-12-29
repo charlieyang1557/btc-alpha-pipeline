@@ -1,5 +1,7 @@
 """Synthetic production-broker regressions for the September execution audit."""
+import logging
 from datetime import date, datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import backtrader as bt
@@ -86,13 +88,27 @@ def test_cancelled_deferred_entry_releases_pending_state():
     assert sum(buy for buy, _ in strat.analyzers.probe.submitted) <= 3
 
 
-def test_cancelled_deferred_exit_retries_one_close_without_losing_hold_clock():
+def _engine_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Exclude separate broker diagnostics such as zero-volume deferral warnings."""
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == engine.__name__ and r.levelno == logging.WARNING
+    ]
+
+
+def test_cancelled_deferred_exit_retries_one_close_without_losing_hold_clock(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A canceled exit is reported once and the replacement still closes the entry."""
     strat = run_synthetic(compiled(), [1, 1, 1] + [0] * 26 + [1] * 3)
     assert len(strat.analyzers.trades.get_trades()) == 1
     assert min(strat.analyzers.probe.positions) >= 0
     assert len(strat.analyzers.probe.cancelled) == 1
     assert sum(not buy for buy, _ in strat.analyzers.probe.submitted) == 2
     assert strat._entry_bar is None
+    assert strat.analyzers.trades.get_order_failure_counts()["Canceled"] == 1
+    warning, = _engine_warnings(caplog)
+    assert "Canceled" in warning and "SELL" in warning
 
 
 @pytest.mark.parametrize("baseline,params,prices", [
@@ -169,6 +185,66 @@ def test_train_floors_use_actual_positions_and_reset_each_window(monkeypatch, mo
 
 class SyntheticIdle(bt.Strategy):
     STRATEGY_NAME = "audit_idle"
+
+
+@pytest.mark.parametrize("next_open, margin", [(102.0, 1), (100.5, 0)])
+def test_gap_reports_margin_without_changing_fills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    next_open: float, margin: int,
+) -> None:
+    """Use the production sizer and broker on both sides of the cash limit."""
+    idx = pd.date_range("2020-01-01", periods=6, freq="h", tz="UTC")
+    prices = [100., 100., next_open, 101., 101., 101.]
+    bars = pd.DataFrame({key: prices for key in ("open", "high", "low", "close")})
+    bars["open_time_utc"] = idx.astype("datetime64[ms, UTC]")
+    bars["volume"] = 1.
+    path = tmp_path / "gap.parquet"
+    bars.to_parquet(path, index=False)
+    features = pd.DataFrame({"open_time_utc": idx, "hour_of_day": idx.hour})
+    monkeypatch.setattr(engine, "RESULTS_DIR", tmp_path / "results")
+    result = engine.run_backtest(
+        compiled(), idx[0].to_pydatetime(), idx[-1].to_pydatetime(),
+        strategy_params={"features_df_override": features}, parquet_path=path,
+        write_registry=False,
+    )
+    warnings = _engine_warnings(caplog)
+    # Backtrader strips the UTC timezone and the DSL skips the first bar for warmup.
+    assert pd.to_datetime(result.positions.index, utc=True).equals(idx[1:])
+    if margin:
+        assert result.trades == []
+        assert result.trade_csv_path is None
+        assert result.positions.eq(0).all()
+        assert result.equity_curve.eq(10_000.).all()
+        assert len(warnings) == 1
+        assert "Margin" in warnings[0] and "BUY" in warnings[0]
+        assert "2020-01-01T01:00:00Z" in warnings[0]
+    else:
+        trade, = result.trades
+        assert (trade["entry_price"], trade["exit_price"], trade["size"]) == (next_open, 101., 99.)
+        assert list(result.positions) == [0., 99., 0., 0., 0.]
+        assert warnings == []
+    assert result.order_failure_counts == {
+        "Margin": margin, "Rejected": 0, "Expired": 0, "Canceled": 0,
+    }
+
+
+def test_order_failure_counts_distinct_orders_only(caplog: pytest.LogCaptureFixture) -> None:
+    """Repeated terminal notifications and interim states must not inflate counts."""
+    collector = run_synthetic(SyntheticIdle, [1] * 4).analyzers.trades
+    for status in (bt.Order.Rejected, bt.Order.Expired, bt.Order.Rejected):
+        order = bt.BuyOrder(simulated=True, price=100., size=1)
+        for state in (bt.Order.Submitted, bt.Order.Accepted, bt.Order.Partial, status):
+            order.status = state
+            collector.notify_order(order)
+        collector.notify_order(order.clone())
+    assert collector.get_trades() == []
+    assert collector.get_order_failure_counts() == {
+        "Margin": 0, "Rejected": 2, "Expired": 1, "Canceled": 0,
+    }
+    warnings = _engine_warnings(caplog)
+    assert len(warnings) == 3
+    assert sum("Rejected" in msg for msg in warnings) == 2
+    assert sum("Expired" in msg for msg in warnings) == 1
 
 
 def synthetic_engine_feed(monkeypatch):

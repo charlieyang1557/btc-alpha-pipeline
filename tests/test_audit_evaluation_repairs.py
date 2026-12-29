@@ -228,6 +228,27 @@ def _registry_row(db_path, run_id, parent=None, notes="original"):
         connection.close()
 
 
+def test_unpaired_staged_identifiers_rejected_before_publication(tmp_path: Path) -> None:
+    """An invalid staged child must not replace an existing cohort."""
+    import sqlite3
+    from contextlib import closing
+
+    from scripts.evaluation_artifacts import publish_staged_registry
+
+    target = tmp_path / "registry.sqlite"
+    stage = tmp_path / "staged.sqlite"
+    _registry_row(target, "parent")
+    _registry_row(stage, "parent", notes="replacement")
+    _registry_row(stage, "child", parent="parent")
+    with closing(sqlite3.connect(stage)) as conn:
+        conn.execute("UPDATE runs SET batch_id = 'batch' WHERE run_id = 'child'")
+        conn.commit()
+    with pytest.raises(ValueError, match="hypothesis_hash"):
+        publish_staged_registry(stage, target, replace_parent="parent")
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("SELECT run_id, notes FROM runs").fetchall() == [("parent", "original")]
+
+
 def test_failed_registry_publication_rolls_back_directory_and_rows(tmp_path):
     import sqlite3
     from scripts.evaluation_artifacts import staged_output_dir, publish_staged_registry

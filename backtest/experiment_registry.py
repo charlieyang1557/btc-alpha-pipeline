@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -277,6 +278,30 @@ def get_split_version() -> str:
 # ---------------------------------------------------------------------------
 
 
+def validate_run_identifiers(run_data: Mapping[str, Any]) -> None:
+    """Require paired identifiers for individual runs, including walk-forward summaries."""
+    # SQLite resolves column names case-insensitively. Reject ambiguous duplicate keys.
+    fields = {}
+    for column, value in run_data.items():
+        name = column.lower()
+        if name in ("run_type", "batch_id", "hypothesis_hash"):
+            if name in fields:
+                raise ValueError(f"Duplicate run field: {name}")
+            fields[name] = value
+    if fields.get("run_type") == "batch_summary":
+        return
+    batch_id = fields.get("batch_id")
+    hypothesis_hash = fields.get("hypothesis_hash")
+    if batch_id is None and hypothesis_hash is None:
+        return
+    for name, value in (("batch_id", batch_id), ("hypothesis_hash", hypothesis_hash)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"Missing or invalid {name}: provide nonblank batch_id and hypothesis_hash "
+                "together or omit both"
+            )
+
+
 def insert_run(conn: sqlite3.Connection, run_data: dict[str, Any]) -> str:
     """Insert a new experiment run into the registry.
 
@@ -291,12 +316,13 @@ def insert_run(conn: sqlite3.Connection, run_data: dict[str, Any]) -> str:
         The run_id of the inserted row.
 
     Raises:
-        ValueError: If required fields are missing.
+        ValueError: If required fields are missing or run identifiers are invalid.
     """
     required = ["strategy_name", "strategy_source"]
     for field in required:
         if field not in run_data:
             raise ValueError(f"Missing required field: {field}")
+    validate_run_identifiers(run_data)
 
     # Auto-fill defaults
     run_data.setdefault("run_id", str(uuid.uuid4()))
@@ -307,7 +333,8 @@ def insert_run(conn: sqlite3.Connection, run_data: dict[str, Any]) -> str:
     run_data.setdefault("feature_version", "none")
     run_data.setdefault("review_status", "pending")
 
-    columns = ", ".join(run_data.keys())
+    # Treat each validated key as one literal column name, as in staged publication.
+    columns = ", ".join('"' + name.replace('"', '""') + '"' for name in run_data)
     placeholders = ", ".join(["?"] * len(run_data))
     values = list(run_data.values())
 

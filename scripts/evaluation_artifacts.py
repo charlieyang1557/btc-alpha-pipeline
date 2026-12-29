@@ -73,7 +73,7 @@ def publish_staged_registry(staged_db: Path, target_db: Path, *, replace_parent:
     operator recovery from the retained directory backup.
     """
     import sqlite3
-    from backtest.experiment_registry import create_table, get_connection
+    from backtest.experiment_registry import create_table, get_connection, validate_run_identifiers
 
     if not staged_db.exists():
         return
@@ -88,6 +88,9 @@ def publish_staged_registry(staged_db: Path, target_db: Path, *, replace_parent:
         source.close()
     if not rows:
         return
+    # Bulk publication bypasses insert_run. Validate the whole cohort before replacement.
+    for row in rows:
+        validate_run_identifiers(dict(zip(columns, row, strict=True)))
     destination = get_connection(target_db)
     try:
         create_table(destination)

@@ -48,7 +48,7 @@ import pyarrow.parquet as pq
 from backtest.artifact_schema import LineageContext
 from backtest.bt_parquet_feed import ParquetFeed
 from backtest.execution_model import configure_cerebro
-from backtest.experiment_registry import get_git_commit
+from backtest.experiment_registry import get_git_commit, validate_run_identifiers
 from backtest.metrics import compute_all_metrics
 from backtest.slippage import load_execution_config
 from backtest.wf_lineage import CORRECTED_WF_ENGINE_COMMIT
@@ -181,6 +181,11 @@ def _ensure_strategies_loaded() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _empty_order_failure_counts() -> dict[str, int]:
+    """Keep cash failures (Margin) distinct from explicit broker rejections."""
+    return {"Margin": 0, "Rejected": 0, "Expired": 0, "Canceled": 0}
+
+
 class TradeCollector(bt.Analyzer):
     """Collects completed trades with correct signal/fill time semantics.
 
@@ -203,6 +208,8 @@ class TradeCollector(bt.Analyzer):
         self._open_orders: dict[int, dict[str, Any]] = {}
         self._trades: list[dict[str, Any]] = []
         self._trade_counter = 0
+        self._order_failure_counts = _empty_order_failure_counts()
+        self._failed_order_refs: set[int] = set()
 
     def notify_order(self, order: bt.order.Order) -> None:
         """Track order lifecycle for signal/fill time extraction.
@@ -211,6 +218,19 @@ class TradeCollector(bt.Analyzer):
         and executed.dt (fill time). These are then matched to trades.
         """
         if order.status != order.Completed:
+            status = order.getstatusname()
+            if status in self._order_failure_counts and order.ref not in self._failed_order_refs:
+                self._failed_order_refs.add(order.ref)
+                self._order_failure_counts[status] += 1
+                signal_time = (
+                    bt.num2date(order.created.dt, tz=timezone.utc, naive=False)
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if order.created.dt else "unknown"
+                )
+                logger.warning(
+                    "Order ref=%d side=%s status=%s signal_time_utc=%s",
+                    order.ref, "BUY" if order.isbuy() else "SELL", status, signal_time,
+                )
             return
 
         # Convert Backtrader float datetimes to Python datetimes
@@ -314,6 +334,10 @@ class TradeCollector(bt.Analyzer):
     def get_trades(self) -> list[dict[str, Any]]:
         """Return all completed trades."""
         return list(self._trades)
+
+    def get_order_failure_counts(self) -> dict[str, int]:
+        """Return counts of distinct failed orders by Backtrader terminal status."""
+        return self._order_failure_counts.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +718,7 @@ class BacktestResult:
     end_date: datetime
     params: dict[str, Any] = field(default_factory=dict)
     positions: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    order_failure_counts: dict[str, int] = field(default_factory=_empty_order_failure_counts)
 
 
 # ---------------------------------------------------------------------------
@@ -856,6 +881,7 @@ def run_backtest(
         end_date=end_date,
         params=strategy_params,
         positions=equity_collector.get_positions(),
+        order_failure_counts=trade_collector.get_order_failure_counts(),
     )
 
     logger.info(
@@ -998,9 +1024,9 @@ def _write_to_registry(
         train_start: Train window start (NULL for Phase 1A).
         train_end: Train window end (NULL for Phase 1A).
         notes: Custom notes string. Falls back to JSON params if None.
-        batch_id: Phase 2B batch UUID (NULL for pre-batch runs).
-        hypothesis_hash: DSL canonical hash (NULL for hand-written
-            baselines; set for DSL-compiled runs).
+        batch_id: Phase 2B batch UUID. Outside batch summaries, supply
+            both identifiers or neither after resolving lineage.
+        hypothesis_hash: DSL canonical hash paired with batch_id.
         regime_holdout_passed: Regime-holdout AND gate outcome. NULL
             means "holdout did not run for this row" (applies to every
             run_type other than ``"regime_holdout"``).
@@ -1510,6 +1536,8 @@ def _write_to_registry(
                     f"artifact may have been tampered or path is stale)."
                 )
 
+    # Resolve lineage first, then reject incomplete rows before opening or migrating a DB.
+    validate_run_identifiers(run_data)
     conn = get_connection(db_path)
     try:
         create_table(conn)
@@ -2160,7 +2188,7 @@ class RegimeHoldoutResult:
 
     run_id: str
     parent_run_id: str
-    batch_id: str
+    batch_id: str | None
     hypothesis_hash: str | None
     regime_holdout_passed: bool
     sharpe_ratio: float
@@ -2378,7 +2406,7 @@ def _evaluate_regime_holdout_pass(
 # not change that.
 def run_regime_holdout(
     dsl: "Any",
-    batch_id: str,
+    batch_id: str | None,
     parent_run_id: str,
     *,
     regime_key: str = "v2.regime_holdout",
@@ -2436,7 +2464,8 @@ def run_regime_holdout(
         dsl: Validated :class:`StrategyDSL` instance describing the
             hypothesis. May be None if ``strategy_cls`` is provided
             (testing path with hand-coded strategies).
-        batch_id: Phase 2B batch UUID this hypothesis belongs to.
+        batch_id: Phase 2B batch UUID, or None for an unbatched manual
+            strategy. A lineage context may supply missing identifiers.
         parent_run_id: ``run_id`` of the train walk-forward summary
             row that produced this hypothesis. Stored verbatim in the
             registry's ``parent_run_id`` column for lineage queries.
@@ -2598,6 +2627,18 @@ def run_regime_holdout(
                 "if provided at LC-b path (LC.source_batch_id STRICT non-empty field). "
                 "Pass None to inherit positional batch_id, or pass a non-empty string."
             )
+        if batch_id is None:
+            batch_id = source_batch_id
+    elif lineage_context is not None:
+        if batch_id is None:
+            batch_id = lineage_context.source_batch_id
+        if hypothesis_hash is None:
+            hypothesis_hash = lineage_context.hypothesis_hash
+
+    # Reject unpaired identifiers before a backtest can publish a trade CSV.
+    validate_run_identifiers({
+        "run_type": "regime_holdout", "batch_id": batch_id, "hypothesis_hash": hypothesis_hash,
+    })
 
     # ---- Existing: run backtest + evaluate pass (lines 2435-2446 unchanged) ----
     result = run_backtest(

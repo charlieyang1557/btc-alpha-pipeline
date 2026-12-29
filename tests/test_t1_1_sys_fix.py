@@ -545,7 +545,7 @@ class TestB2ConflictCheckHypothesisHash:
             )
 
     def test_hypothesis_hash_scalar_only_no_lc_passes(self, tmp_path: Path) -> None:
-        """Scalar hypothesis_hash without LC: stored in registry (backward compat)."""
+        """Scalar identifiers round-trip without a lineage context."""
         from backtest.engine import _write_to_registry
         from backtest.execution_model import ConstantSlippage
         from backtest.slippage import load_execution_config
@@ -578,18 +578,17 @@ class TestB2ConflictCheckHypothesisHash:
             },
             db_path=db_path,
             hypothesis_hash="scalar-only-hash",
+            batch_id="scalar-only-batch",
             lineage_context=None,
         )
-        # Verify hypothesis_hash persisted
         conn = sqlite3.connect(str(db_path))
         try:
             row = conn.execute(
-                "SELECT hypothesis_hash FROM runs WHERE run_id = ?", (run_id,)
+                "SELECT hypothesis_hash, batch_id FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
         finally:
             conn.close()
-        assert row is not None
-        assert row[0] == "scalar-only-hash"
+        assert row == ("scalar-only-hash", "scalar-only-batch")
 
     def test_hypothesis_hash_lc_only_no_scalar_passes(self, tmp_path: Path) -> None:
         """LC hypothesis_hash without scalar: stored in registry (LC-only path)."""

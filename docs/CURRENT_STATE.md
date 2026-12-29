@@ -1,11 +1,21 @@
 # Current operating state
 
-Updated 2026-09-17 for the repository-wide audit repairs. This index supersedes older **current-status descriptions**, including README's former Path-3 marker and CLAUDE.md's opening Phase-2A paragraph. It does not replace sealed research decisions, authorize a new experiment, or change execution/date-split configuration.
+Updated 2026-12-29 UTC. This index supersedes older status descriptions in README and CLAUDE.md. Sealed research decisions and execution and date-split settings remain in force.
 
 - **BTC research remains frozen.** The recorded Path A–D and evaluation-layer conclusions do not establish a deployable edge. See [freeze decision](phase5/POST_PATHD_FREEZE_NOTE.md) and [phase history](phase_marker_history.md).
-- **Equities work is at data feasibility and draft design.** The [confirmatory design](superpowers/specs/2026-06-15-equities-confirmatory-backtest-preregistration-design.md) is not locked. Price proximity alone cannot pass the H2 delisting gate. Gate-1 evidence and the statistical choices identified in the [audit errata](operations/AUDIT_ERRATA_2026-09-17.md) remain prerequisites to a confirmatory run.
+- **US equities research is paused.** No data purchase, design lock or backtest. The [draft design](superpowers/specs/2026-06-15-equities-confirmatory-backtest-preregistration-design.md) uses only post-publication evidence for a decision. Its illustrative window from 2010 provides about 16 years. Changing vendors cannot resolve the shortfall in statistical power. Whether an edge exists remains open.
 - **The current software work repairs research validity.** [Repair scope](superpowers/plans/2026-09-17-audit-repairs.md) covers data identity/freshness, safe publication, execution state, API accounting, evaluation evidence, diagnostics, and reproducible installation. A fixed engine does not retroactively validate old runs.
 - **Deployment is not implemented.** `risk/`, `paper_trading/`, and `live/` remain future-stage scaffolding.
+
+## What would reopen equities research
+
+The feasibility calculation uses annualized net active return divided by tracking error (information ratio, IR) against an equally weighted portfolio with the same liquidity screen. With independent monthly returns, a normal approximation, one-sided 5% tests and 80% power against zero, the minimum detectable IR is **0.62** for one portfolio or **0.85** after Bonferroni adjustment for ten. Detecting IR 0.30 against zero takes about **69 years** for one test.
+
+**Before reconsidering data**, propose a design with at most about **20%** probability of an inconclusive outcome at every true IR from 0 to 0.30. In the draft's illustrative calculation, uncertainty means the evidence can neither establish a positive IR nor rule out 0.30. Over 16 years the probability per portfolio is **62–70%** for one test or **91–95%** after adjustment for ten. The single-test approximation needs **87 whole years** to meet the 20% target. These are planning assumptions. The benchmark and economic threshold remain open.
+
+**Position sizing still needs repair before equities use.** The engine sizes a buy for 99% of cash at the signal close. With the default 7 bps per side, a gap up of about 0.94% at the next open can exhaust cash and cause rejection. Warnings and `BacktestResult.order_failure_counts` now expose failures. Sizing and fills are unchanged.
+
+Gate-1 evidence and the [audit corrections](operations/AUDIT_ERRATA_2026-09-17.md) still apply. Price proximity alone cannot pass the H2 delisting gate. Omit sector neutralization without historical classifications.
 
 ## Operating boundaries
 

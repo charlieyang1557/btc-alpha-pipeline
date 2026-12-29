@@ -922,6 +922,7 @@ class TestBCNarrowPhase2ProducerEdits:
                             "T_obs": expected_t_obs,
                             "regime_key": kwargs.get("regime_key", "evaluation_regimes.forward_2026"),
                             "batch_id": kwargs.get("source_batch_id"),  # child.batch_id = source_batch_id (per Phase 0)
+                            "hypothesis_hash": artifact_dir.name,
                         })
                 finally:
                     conn.close()
@@ -2062,6 +2063,7 @@ class TestBCNarrowPhase2ProducerEdits:
                     "fee_model": "effective_15bps_per_side",
                     "initial_capital": 10_000.0,
                     "batch_id": BCNARROW_SOURCE_BATCH_ID,  # ← child.batch_id per spec
+                    "hypothesis_hash": "test_child_hash",
                 })
         finally:
             conn.close()

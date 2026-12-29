@@ -1,8 +1,29 @@
 # Equities Long-Only Confirmatory Backtest — Pre-Registration DESIGN (DRAFT v2)
 
+## Paused as of 2026-12-29 UTC
+
+**Do not buy data, lock the design or run a backtest.** The [current decision](../../CURRENT_STATE.md) supersedes the proposed next steps below. Section 3.7 requires adequate power before a run. The [research memo](../../equities_pivot/DEEP_RESEARCH_GO_NO_GO_v1.md) considered 25 or more years and an effect near 0.5. Only post-publication years count for this decision, about 16 years using 2010 as an illustrative start. Longer vendor histories can support diagnostics only. The design cannot reliably distinguish the effects of interest. The existence of an edge remains unresolved.
+
+**Feasibility check.** For illustration, compare the portfolio with an equally weighted passive portfolio subject to the same liquidity screen. Use net active returns and annualized information ratio (IR), the ratio of annualized active return to tracking error. Assume independent monthly observations, a normal approximation and standard error `1/√T` for T years. These calculations use no market observations and settle none of the choices in §§3.5–3.7.
+
+| Illustrative search | One-sided level per direction | Minimum IR detectable against zero at 80% power | Inconclusive probability per portfolio for true IR in [0, 0.30] |
+|---|---:|---:|---:|
+| One portfolio | 5% | 0.62 | 62–70% |
+| Ten portfolios, Bonferroni | 0.5% | 0.85 | 91–95% |
+
+For this check, 0.30 is an illustrative minimum worthwhile IR. The outcome is inconclusive when the lower one-sided bound is at or below zero and the upper one-sided bound is at or above 0.30. The probability peaks at IR 0.15. Detecting a positive IR alone cannot establish that the portfolio clears an economic threshold. A future design still needs the decision rule and dependence checks in the [audit errata](../../operations/AUDIT_ERRATA_2026-09-17.md).
+
+**Reopen only after a revised design demonstrates at most about 20% inconclusive probability across that entire interval.** With a single test, detecting IR 0.30 against zero at 80% power takes about 69 years. Meeting the stronger worst-case target takes 87 whole years under this approximation. Reconsider data only after the design meets that target.
+
+The paired Sharpe comparison in §3.5b is a separate illustration. Portfolio and passive Sharpe ratios of 0.5 and 0.4–0.5 imply a gap of at most 0.1. Assuming jointly Gaussian monthly returns, correlation 0.90–0.98 and a common annual Sharpe near 0.5 under the null, the detectable gap over 16 years is about **0.13–0.28** at one-sided 5% and 80% power for one comparison.
+
+**Execution prerequisite.** Repair position sizing before using this engine for equities. Sizing a buy for 99% of cash at the signal close can trigger a `Margin` rejection on a next-open gap up of about 0.94% with the default 7 bps per side. The engine now logs and counts such orders. The sizing rule remains unchanged. Omit sector neutralization while historical sector classifications are unavailable.
+
+## Historical draft and audit notes
+
 **2026-09-17 audit addendum:** Before LOCK, apply the [statistical and data corrections](../../operations/AUDIT_ERRATA_2026-09-17.md). In particular, §3.5's “DSR-deflated alpha t” is undefined, §3.10 requires historical sector evidence, and §4's below-bar outcome needs an uncertainty-aware decision. This draft remains unapproved.
 
-**Status:** DRAFT v2 (2-leg findings folded 2026-07-02) — pre-registration **NOT yet locked**. Awaiting Charlie review + a LOCK register. **Authorizes nothing**; the actual backtest RUN is a separate future Charlie register, **gated on Gate-1 data resolution** (WRDS, or a clean retail fallback per the spot-check protocol).
+**Draft v2 remains unlocked.** Any future run requires separate user authorization and Gate-1 evidence. The proposals below remain for historical context.
 **Date:** 2026-06-15 UTC (v1); 2026-07-02 UTC (v2 fold)
 **Branch:** `equities-data-feasibility-scoping`
 **Parents:** [direction spec](2026-06-15-cross-sectional-alpha-go-no-go-direction-design.md); [criteria LOCK](2026-06-03-equities-data-feasibility-criteria-lock.md); deep-research memo [`docs/equities_pivot/DEEP_RESEARCH_GO_NO_GO_v1.md`](../../equities_pivot/DEEP_RESEARCH_GO_NO_GO_v1.md) (SPLIT verdict).

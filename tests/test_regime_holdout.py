@@ -387,18 +387,33 @@ class TestRunRegimeHoldoutRegistryRow:
     """``run_regime_holdout`` writes exactly one registry row with the
     correct run_type, parent linkage, and 4-column D4 metadata."""
 
+    def test_unpaired_batch_id_rejected_before_backtest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A manual strategy cannot silently discard a caller's unpaired batch ID."""
+        from backtest import engine
+        from strategies.baseline.sma_crossover import SMACrossover
+
+        monkeypatch.setattr(engine, "run_backtest", lambda **kw: pytest.fail("unexpected run"))
+        db_path = tmp_path / "unused.db"
+        with pytest.raises(ValueError, match="hypothesis_hash"):
+            engine.run_regime_holdout(
+                dsl=None, batch_id="batch", parent_run_id="parent", strategy_cls=SMACrossover,
+                db_path=db_path, env_config=_make_v2_env_config(),
+            )
+        assert not db_path.exists()
+
     def test_row_shape_and_lineage(self, tmp_path):
         from backtest.engine import run_regime_holdout
         from strategies.baseline.sma_crossover import SMACrossover
 
         parquet = _make_holdout_parquet(tmp_path)
         db_path = tmp_path / "experiments.db"
-        batch_id = str(uuid.uuid4())
         parent_run_id = str(uuid.uuid4())
 
         result = run_regime_holdout(
             dsl=None,
-            batch_id=batch_id,
+            batch_id=None,
             parent_run_id=parent_run_id,
             strategy_cls=SMACrossover,
             strategy_params={"fast_period": 20, "slow_period": 50},
@@ -407,7 +422,8 @@ class TestRunRegimeHoldoutRegistryRow:
             env_config=_make_v2_env_config(),
         )
 
-        assert result.batch_id == batch_id
+        assert result.batch_id is None
+        assert result.hypothesis_hash is None
         assert result.parent_run_id == parent_run_id
         assert result.regime_holdout_passed in (True, False)
 
@@ -425,8 +441,8 @@ class TestRunRegimeHoldoutRegistryRow:
         row = dict(rows[0])
         assert row["run_type"] == "regime_holdout"
         assert row["parent_run_id"] == parent_run_id
-        assert row["batch_id"] == batch_id
-        # hypothesis_hash is NULL when strategy_cls is passed without dsl.
+        # A manual run without a DSL or lineage context has neither identifier.
+        assert row["batch_id"] is None
         assert row["hypothesis_hash"] is None
         # INTEGER 0/1 encoding — never NULL for a holdout row.
         assert row["regime_holdout_passed"] in (0, 1)
@@ -456,7 +472,7 @@ class TestRunRegimeHoldoutRegistryRow:
 
         result = run_regime_holdout(
             dsl=None,
-            batch_id=str(uuid.uuid4()),
+            batch_id=None,
             parent_run_id=str(uuid.uuid4()),
             strategy_cls=SMACrossover,
             parquet_path=parquet,
@@ -584,7 +600,7 @@ class TestIntegrationTwoSummariesPlusHoldout:
         # --- Holdout linked to summary 1 ---
         ho = run_regime_holdout(
             dsl=None,
-            batch_id=str(uuid.uuid4()),
+            batch_id=None,
             parent_run_id=wf1.summary_run_id,
             strategy_cls=SMACrossover,
             strategy_params={"fast_period": 20, "slow_period": 50},
@@ -947,7 +963,7 @@ class TestRegimeHoldoutBoundaryAnchor:
 
         result = run_regime_holdout(
             dsl=None,
-            batch_id="t10-test-batch",
+            batch_id=None,
             parent_run_id="t10-test-parent",
             strategy_cls=SMACrossover,
             db_path=tmp_path / "regime_t10.db",
@@ -1247,7 +1263,7 @@ class TestRunRegimeHoldoutRegimeKey:
         parquet = _make_holdout_parquet(tmp_path)
         result = run_regime_holdout(
             dsl=None,
-            batch_id="rk-default-batch",
+            batch_id=None,
             parent_run_id="rk-default-parent",
             strategy_cls=SMACrossover,
             strategy_params={"fast_period": 20, "slow_period": 50},
@@ -1309,7 +1325,7 @@ class TestRunRegimeHoldoutRegimeKey:
         with caplog.at_level(logging.INFO, logger="backtest.engine"):
             result = run_regime_holdout(
                 dsl=None,
-                batch_id="rk-val-batch",
+                batch_id=None,
                 parent_run_id="rk-val-parent",
                 regime_key="v2.validation",
                 strategy_cls=SMACrossover,
@@ -1374,7 +1390,7 @@ class TestRunRegimeHoldoutRegimeKey:
         with caplog.at_level(logging.INFO, logger="backtest.engine"):
             run_regime_holdout(
                 dsl=None,
-                batch_id="rk-noinh-batch",
+                batch_id=None,
                 parent_run_id="rk-noinh-parent",
                 strategy_cls=SMACrossover,
                 strategy_params={"fast_period": 20, "slow_period": 50},

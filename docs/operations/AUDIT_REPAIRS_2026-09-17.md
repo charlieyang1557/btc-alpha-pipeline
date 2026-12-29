@@ -55,3 +55,5 @@ Current references: [operating state](../CURRENT_STATE.md), [exposure ledger](DA
 - Transfer uses per-file preimage and reviewed-payload hashes, an original-source backup, and post-copy verification. Existing unrelated work is excluded from the repair manifest.
 
 The strict suite emitted four pandas deprecation warnings from the existing `pct_change()` default behavior; they are not test failures. Missing-data regression checks passed. The two expected failures cover the existing DS8 policy gap: whether missing `hypothesis_hash`/`batch_id` must always be rejected or remain allowed for hand-written Phase-1 baselines. Their strict expected-failure markers remain; this repair does not silently choose a new metadata policy. The ten deliberate leakage-test skips cover reversal-invariant factors whose causality is checked separately. Neither category is counted as passing tests.
+
+On 2026-12-29, the user approved the rule that `batch_id` and `hypothesis_hash` must both be present or both be absent except for `batch_summary`, and the two expected-failure markers were removed (the rule enforces pairing only and does not require every DSL run to have identifiers).

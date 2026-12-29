@@ -94,6 +94,37 @@ class TestCreateTable:
 
 
 class TestInsertRun:
+    @pytest.mark.parametrize("identifiers, missing", [
+        ({"batch_id": "batch"}, "hypothesis_hash"),
+        ({"hypothesis_hash": "hash"}, "batch_id"),
+        ({"BATCH_ID": "batch"}, "hypothesis_hash"),
+        ({"Hypothesis_Hash": "hash"}, "batch_id"),
+        ({"BATCH_ID": None, "batch_id": "batch", "hypothesis_hash": "hash"}, "batch_id"),
+        ({"batch_id": " ", "hypothesis_hash": "hash"}, "batch_id"),
+        ({"batch_id": "batch", "hypothesis_hash": ""}, "hypothesis_hash"),
+        ({"run_type": "walk_forward_summary", "batch_id": "batch"}, "hypothesis_hash"),
+    ])
+    def test_invalid_identifiers_leave_no_row(
+        self, db_conn: sqlite3.Connection, identifiers: dict[str, str], missing: str,
+    ) -> None:
+        """Direct inserts also enforce pairing, including the default single run."""
+        with pytest.raises(ValueError, match=missing):
+            insert_run(db_conn, _sample_run(**identifiers))
+        assert list_runs(db_conn) == []
+
+    def test_batch_summary_can_identify_only_the_batch(self, db_conn: sqlite3.Connection) -> None:
+        """A batch summary has no individual hypothesis."""
+        run_id = insert_run(db_conn, _sample_run(run_type="batch_summary", batch_id="batch"))
+        row = get_run(db_conn, run_id)
+        assert row["batch_id"] == "batch"
+        assert row["hypothesis_hash"] is None
+
+    def test_identifier_column_case_matches_sqlite(self, db_conn: sqlite3.Connection) -> None:
+        """A complete pair round-trips even if the caller varies column casing."""
+        run_id = insert_run(db_conn, _sample_run(BATCH_ID="batch", Hypothesis_Hash="hash"))
+        row = get_run(db_conn, run_id)
+        assert (row["batch_id"], row["hypothesis_hash"]) == ("batch", "hash")
+
     def test_basic_insert(self, db_conn):
         run_id = insert_run(db_conn, _sample_run())
         assert run_id is not None
