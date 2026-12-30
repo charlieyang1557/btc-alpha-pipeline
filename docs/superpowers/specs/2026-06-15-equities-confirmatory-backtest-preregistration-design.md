@@ -17,7 +17,7 @@ For this check, 0.30 is an illustrative minimum worthwhile IR. The outcome is in
 
 The paired Sharpe comparison in §3.5b is a separate illustration. Portfolio and passive Sharpe ratios of 0.5 and 0.4–0.5 imply a gap of at most 0.1. Assuming jointly Gaussian monthly returns, correlation 0.90–0.98 and a common annual Sharpe near 0.5 under the null, the detectable gap over 16 years is about **0.13–0.28** at one-sided 5% and 80% power for one comparison.
 
-**Execution prerequisite.** Repair position sizing before using this engine for equities. Sizing a buy for 99% of cash at the signal close can trigger a `Margin` rejection on a next-open gap up of about 0.94% with the default 7 bps per side. The engine now logs and counts such orders. The sizing rule remains unchanged. Omit sector neutralization while historical sector classifications are unavailable.
+**Execution update, 2026-12-30 UTC.** The [single-asset sizing repair](../../CURRENT_STATE.md) reduces otherwise unaffordable cash-sized fractional entries at a gap up. Any future equities design still needs portfolio cash allocation, share precision, missing-open treatment and independent execution tests. Omit sector neutralization while historical sector classifications are unavailable.
 
 ## Historical draft and audit notes
 

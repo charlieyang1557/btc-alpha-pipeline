@@ -79,6 +79,7 @@ from typing import Any, Callable
 import backtrader as bt
 import pandas as pd
 
+from backtest.execution_model import CashSizedUnits
 from factors.build_features import (
     DEFAULT_FEATURES_PATH,
     DEFAULT_RAW_PATH,
@@ -826,7 +827,7 @@ def compile_dsl_to_strategy(
                             / float(self.data.close[0])
                         )
                         if size > 0.0:
-                            self._pending_order = self.buy(size=size)
+                            self._pending_order = self.buy(size=CashSizedUnits(size))
                         # A zero fraction declines entry; fill notifications
                         # alone establish the holding clock.
                 return

@@ -20,8 +20,10 @@ class OrderProbe(bt.Analyzer):
         self.positions = []
         self.submitted = []
         self.cancelled = []
+        self.notifications = []
 
     def notify_order(self, order):
+        self.notifications.append(order)
         if order.status == order.Submitted:
             self.submitted.append((order.isbuy(), len(self.strategy)))
         elif order.status == order.Canceled:
@@ -31,23 +33,30 @@ class OrderProbe(bt.Analyzer):
         self.positions.append(self.strategy.position.size)
 
 
-def compiled(*, entry_op="==", entry_value=1, max_hold=None):
+def compiled(*, entry_op="==", entry_value=1, max_hold=None, sizing="full_equity"):
     dsl = StrategyDSL.model_validate({
         "name": "audit_synthetic", "description": "Synthetic lifecycle regression",
         "entry": [{"conditions": [{"factor": "hour_of_day", "op": entry_op, "value": entry_value}]}],
         "exit": [{"conditions": [{"factor": "hour_of_day", "op": ">=", "value": 2 if max_hold is None else 100}]}],
-        "position_sizing": "full_equity", "max_hold_bars": max_hold,
+        "position_sizing": sizing, "max_hold_bars": max_hold,
     })
     return compile_dsl_to_strategy(dsl, write_manifest=False)
 
 
-def run_synthetic(cls, volumes, *, features=None, prices=None, params=None):
+def run_synthetic(cls, volumes, *, features=None, prices=None, params=None,
+                  opens=None, commission=None):
     idx = pd.date_range("2020-01-01", periods=len(volumes), freq="h")
     prices = np.full(len(idx), 100.0) if prices is None else prices
     bars = pd.DataFrame({"open": prices, "high": prices, "low": prices,
                          "close": prices, "volume": volumes}, index=idx)
+    if opens is not None:
+        bars["open"] = opens
+        bars["high"] = np.maximum(opens, prices)
+        bars["low"] = np.minimum(opens, prices)
     c = bt.Cerebro()
     configure_cerebro(c)
+    if commission is not None:
+        c.broker.setcommission(commission=commission)
     c.adddata(bt.feeds.PandasData(dataname=bars))
     kwargs = dict(params or {})
     if hasattr(cls, "_DSL"):
@@ -187,10 +196,13 @@ class SyntheticIdle(bt.Strategy):
     STRATEGY_NAME = "audit_idle"
 
 
-@pytest.mark.parametrize("next_open, margin", [(102.0, 1), (100.5, 0)])
-def test_gap_reports_margin_without_changing_fills(
+@pytest.mark.parametrize("next_open,expected_size", [
+    (102., 9900. / 102.), (100.95, 9900. / 100.95),  # fees alone tip the latter over
+    (100.5, 99.), (95., 99.),
+])
+def test_gap_resizes_only_unaffordable_cash_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    next_open: float, margin: int,
+    next_open: float, expected_size: float,
 ) -> None:
     """Use the production sizer and broker on both sides of the cash limit."""
     idx = pd.date_range("2020-01-01", periods=6, freq="h", tz="UTC")
@@ -210,22 +222,132 @@ def test_gap_reports_margin_without_changing_fills(
     warnings = _engine_warnings(caplog)
     # Backtrader strips the UTC timezone and the DSL skips the first bar for warmup.
     assert pd.to_datetime(result.positions.index, utc=True).equals(idx[1:])
-    if margin:
-        assert result.trades == []
-        assert result.trade_csv_path is None
-        assert result.positions.eq(0).all()
-        assert result.equity_curve.eq(10_000.).all()
-        assert len(warnings) == 1
-        assert "Margin" in warnings[0] and "BUY" in warnings[0]
-        assert "2020-01-01T01:00:00Z" in warnings[0]
-    else:
-        trade, = result.trades
-        assert (trade["entry_price"], trade["exit_price"], trade["size"]) == (next_open, 101., 99.)
-        assert list(result.positions) == [0., 99., 0., 0., 0.]
-        assert warnings == []
+    trade, = result.trades
+    assert (trade["entry_price"], trade["exit_price"]) == pytest.approx((next_open, 101.))
+    assert trade["size"] == pytest.approx(expected_size)
+    assert list(result.positions) == pytest.approx([0., expected_size, 0., 0., 0.])
+    fees = expected_size * (next_open + 101.) * .0007
+    assert result.equity_curve.iloc[-1] == pytest.approx(
+        10_000. + expected_size * (101. - next_open) - fees
+    )
+    assert warnings == []
+    assert not any(result.order_failure_counts.values())
+
+
+def test_same_quantity_fixed_buy_still_reports_margin(tmp_path, caplog):
+    class FixedBuy(bt.Strategy):
+        def next(self):
+            if len(self) == 2:
+                self.buy(size=99.)
+
+    idx = pd.date_range("2020-01-01", periods=4, freq="h", tz="UTC")
+    bars = pd.DataFrame({k: [100., 100., 102., 101.] for k in ("open", "high", "low", "close")})
+    bars["open_time_utc"] = idx.astype("datetime64[ms, UTC]")
+    bars["volume"] = 1.
+    path = tmp_path / "fixed.parquet"
+    bars.to_parquet(path, index=False)
+    result = engine.run_backtest(FixedBuy, idx[0].to_pydatetime(), idx[-1].to_pydatetime(),
+                                 parquet_path=path, write_registry=False)
+    assert result.trades == [] and result.trade_csv_path is None
+    assert result.positions.eq(0).all() and result.equity_curve.eq(10_000.).all()
     assert result.order_failure_counts == {
-        "Margin": margin, "Rejected": 0, "Expired": 0, "Canceled": 0,
+        "Margin": 1, "Rejected": 0, "Expired": 0, "Canceled": 0,
     }
+    warning, = _engine_warnings(caplog)
+    assert "Margin" in warning and "BUY" in warning and "2020-01-01T01:00:00Z" in warning
+
+
+def test_gap_never_resizes_parent_independently_of_protective_stop():
+    class BracketBuy(bt.Strategy):
+        def next(self):
+            if len(self) == 1:
+                self.buy_bracket(exectype=bt.Order.Market, stopprice=95., limitexec=None)
+
+    strat = run_synthetic(BracketBuy, [1] * 4, prices=[100., 102., 90., 90.])
+    assert strat.analyzers.probe.positions == [0.] * 4
+    assert strat.analyzers.trades.get_order_failure_counts()["Margin"] == 1
+
+
+def test_gap_leaves_linked_oco_group_unchanged():
+    class LinkedBuy(bt.Strategy):
+        def next(self):
+            if len(self) == 1:
+                first = self.buy()
+                self.buy(size=1., price=1., exectype=bt.Order.Limit, oco=first)
+
+    strat = run_synthetic(LinkedBuy, [1] * 3, prices=[100., 102., 102.])
+    assert strat.analyzers.probe.positions == [0.] * 3
+    counts = strat.analyzers.trades.get_order_failure_counts()
+    assert counts["Margin"] == counts["Canceled"] == 1
+
+
+def test_reusing_order_size_as_fixed_quantity_does_not_opt_in():
+    class ReuseSize(bt.Strategy):
+        def next(self):
+            if len(self) == 1:
+                self.original = self.buy()
+            if len(self) == 2:
+                self.close()
+            if len(self) == 3:
+                self.buy(size=self.original.size)
+
+    strat = run_synthetic(ReuseSize, [1] * 4, prices=[100., 100., 100., 102.])
+    assert strat.analyzers.probe.positions == [0., 99., 0., 0.]
+    assert strat.analyzers.trades.get_order_failure_counts()["Margin"] == 1
+
+
+@pytest.mark.parametrize("open_price,fee,expected", [
+    (100.95, 0., 99.), (100.5, .006, 9900. / 100.5), (102., .0007, 9900. / 102.),
+])
+def test_deferred_buy_uses_actual_open_fee_and_single_fill(open_price, fee, expected):
+    class BuyOnce(bt.Strategy):
+        def next(self):
+            if len(self) == 1:
+                self.buy()
+
+    # The zero-volume open and the eventual fill bar's close must not size this buy.
+    strat = run_synthetic(BuyOnce, [1, 0, 1], opens=[100., 500., open_price],
+                          prices=[100., 500., 80.], commission=fee)
+    submitted, accepted, completed = strat.analyzers.probe.notifications
+    assert [o.status for o in (submitted, accepted, completed)] == [
+        bt.Order.Submitted, bt.Order.Accepted, bt.Order.Completed,
+    ]
+    assert submitted.created.size == accepted.created.size == 99.
+    assert completed.size == completed.created.size == completed.executed.size
+    assert completed.executed.size == pytest.approx(expected)
+    assert completed.executed.remsize == 0.
+    assert completed.executed.price == pytest.approx(open_price)
+    assert completed.executed.comm == pytest.approx(expected * open_price * fee)
+    assert strat.analyzers.probe.positions == pytest.approx([0., 0., expected])
+    assert strat.broker.getcash() >= 0.
+    assert strat.broker.getcash() == pytest.approx(10_000. - expected * open_price * (1 + fee))
+
+
+@pytest.mark.parametrize("zeros", [24, 25])
+def test_gap_respects_deferral_limit(zeros):
+    strat = run_synthetic(compiled(), [1, 1] + [0] * zeros + [1, 1],
+                          prices=[100., 100.] + [500.] * zeros + [102., 100.])
+    probe = strat.analyzers.probe
+    assert sum(buy for buy, _ in probe.submitted) == 1
+    if zeros == 24:
+        assert probe.positions[-2:] == pytest.approx([9900. / 102., 0.])
+        assert probe.cancelled == []
+    else:
+        assert not any(probe.positions)
+        assert len(probe.cancelled) == 1
+    assert strat._pending_order is None
+
+
+@pytest.mark.parametrize("fraction,open_price", [(1., 102.), (.5, 210.)])
+def test_banded_dsl_buy_preserves_signal_budget_after_large_gap(fraction, open_price):
+    sizing = {"factor": "hour_of_day", "bands": [
+        {"lower": 0., "upper": 2., "size": fraction}], "default_size": 0.}
+    strat = run_synthetic(compiled(sizing=sizing), [1] * 5,
+                          prices=[100., 100., open_price, 100., 100.])
+    trade, = strat.analyzers.trades.get_trades()
+    assert trade["size"] == pytest.approx(9900. * fraction / open_price)
+    assert strat.position.size == 0
+    assert strat._pending_order is None
 
 
 def test_order_failure_counts_distinct_orders_only(caplog: pytest.LogCaptureFixture) -> None:
