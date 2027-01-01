@@ -32,7 +32,6 @@ import json
 import math
 import os
 import sys
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,6 +42,7 @@ from agents.orchestrator.ingest import (
     assert_lifecycle_invariant_at_batch_close,
     ingest_output,
 )
+from agents.proposer.batch_id import new_batch_id
 from agents.proposer.interface import (
     BatchContext,
     ProposerOutput,
@@ -226,7 +226,7 @@ def run_stage2b(
     """
     _load_dotenv()
     registry = get_registry()
-    batch_id = str(uuid.uuid4())
+    batch_id = new_batch_id()
     payload_dir = _payload_dir or RAW_PAYLOAD_DIR
     ledger_path = _ledger_path or LEDGER_PATH
 

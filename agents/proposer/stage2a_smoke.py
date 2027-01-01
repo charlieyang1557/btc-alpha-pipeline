@@ -27,7 +27,6 @@ import argparse
 import json
 import os
 import sys
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,6 +52,7 @@ from agents.orchestrator.ingest import (
     assert_lifecycle_invariant_at_batch_close,
     ingest_output,
 )
+from agents.proposer.batch_id import new_batch_id
 from agents.proposer.interface import BatchContext
 from agents.proposer.prompt_builder import audit_prompt_for_leakage, build_prompt
 from agents.proposer.sonnet_backend import (
@@ -74,7 +74,7 @@ def run_stage2a(*, dry_run: bool = False) -> dict:
     """Execute the Stage 2a smoke run. Returns a summary dict."""
     _load_dotenv()
     registry = get_registry()
-    batch_id = str(uuid.uuid4())
+    batch_id = new_batch_id()
     now = datetime.now(timezone.utc)
 
     print(f"[Stage 2a] batch_id={batch_id}")

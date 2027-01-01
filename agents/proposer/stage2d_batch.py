@@ -74,7 +74,6 @@ import os
 import subprocess
 import sys
 import time
-import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +94,7 @@ from agents.orchestrator.ingest import (
     assert_lifecycle_invariant_at_batch_close,
     ingest_output,
 )
+from agents.proposer.batch_id import new_batch_id
 from agents.proposer.interface import (
     BatchContext,
     ProposerOutput,
@@ -948,7 +948,7 @@ def run_stage2d(
     _load_dotenv()
     smoke_theme_override = _resolve_smoke_theme_override()
     registry = get_registry()
-    batch_id = _batch_id if _batch_id is not None else str(uuid.uuid4())
+    batch_id = _batch_id if _batch_id is not None else new_batch_id()
     payload_dir = _payload_dir or RAW_PAYLOAD_DIR
     ledger_path = _ledger_path or LEDGER_PATH
     run_timestamp_utc = datetime.now(timezone.utc).isoformat()
