@@ -1,9 +1,9 @@
 # Current operating state
 
-Updated 2026-12-30 UTC. This index supersedes older status descriptions in README and CLAUDE.md. Sealed research decisions and execution and date-split settings remain in force.
+Updated 2027-01-01 UTC. This index supersedes older status descriptions in README and CLAUDE.md. Sealed research decisions and execution and date-split settings remain in force.
 
 - **BTC research remains frozen.** The recorded Path A–D and evaluation-layer conclusions do not establish a deployable edge. See [freeze decision](phase5/POST_PATHD_FREEZE_NOTE.md) and [phase history](phase_marker_history.md).
-- **Multi-asset crypto ranking remains deferred.** The [offline feasibility review](phase5/CRYPTO_CROSS_SECTIONAL_FEASIBILITY.md) finds no verified point-in-time panel or adequate independent confirmation window. Its cost and power figures are scenarios. Relative ranking remains untested. No new build or market experiment is authorized.
+- **Multi-asset crypto ranking remains deferred.** The [four-step assessment](phase5/CRYPTO_CROSS_SECTIONAL_INVESTMENT_DECISION.md) extends the [offline review](phase5/CRYPTO_CROSS_SECTIONAL_FEASIBILITY.md). Even the venue's entire history falls short in the planning case. Historical membership, exits and executable costs remain unverified. Reconsider only with a credible path to both adequate power and auditable data. Relative ranking remains untested. No data purchase, engine build or market experiment is authorized.
 - **US equities research is paused.** No data purchase, design lock or backtest. The [draft design](superpowers/specs/2026-06-15-equities-confirmatory-backtest-preregistration-design.md) uses only post-publication evidence for a decision. Its illustrative window from 2010 provides about 16 years. Changing vendors cannot resolve the shortfall in statistical power. Whether an edge exists remains open.
 - **The current software work repairs research validity.** [Repair scope](superpowers/plans/2026-09-17-audit-repairs.md) covers data identity/freshness, safe publication, execution state, API accounting, evaluation evidence, diagnostics, and reproducible installation. A fixed engine does not retroactively validate old runs.
 - **Deployment is not implemented.** `risk/`, `paper_trading/`, and `live/` remain future-stage scaffolding.
